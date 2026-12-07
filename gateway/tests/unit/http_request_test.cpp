@@ -107,6 +107,20 @@ int main() {
         assert(result.status == ParseStatus::BadRequest);
     }
 
-    std::cout << "All 8 HTTP parser tests passed!\n";
+    // Test 9: duplicate authentication headers are preserved as metadata.
+    {
+        auto result = parseHttpRequest(
+            "GET /api/health HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-API-Key: first\r\n"
+            "x-api-key: second\r\n"
+            "\r\n"
+        );
+
+        assert(result.status == ParseStatus::Complete);
+        assert(result.request.duplicate_headers.contains("x-api-key"));
+    }
+
+    std::cout << "All 9 HTTP parser tests passed!\n";
     return 0;
 }

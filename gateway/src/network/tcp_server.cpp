@@ -5,6 +5,7 @@
 #include "proxy/reverse_proxy.hpp"
 #include "router/http_router.hpp"
 #include "security/ipv4_access_control.hpp"
+#include "security/authentication.hpp"
 #include "security/token_bucket.hpp"
 
 #include <arpa/inet.h>
@@ -278,6 +279,9 @@ bool validResourceConfig(const TcpServerConfig& config) {
            config.rate_limit_per_second <= 1'000'000.0 &&
            config.rate_limit_entry_ttl.count() > 0 &&
            config.rate_limit_entry_ttl <= MAX_TIMEOUT &&
+           cloudshield::security::isValidAuthenticationConfig(
+               config.authentication
+           ) &&
            config.client_idle_timeout.count() > 0 &&
            config.client_idle_timeout <= MAX_TIMEOUT &&
            config.backend_connect_timeout.count() > 0 &&
@@ -646,6 +650,44 @@ void processHttpRequest(
             response.body = "CloudShield: request rate exceeded.\n";
             response.headers["Retry-After"] =
                 std::to_string(std::max<std::int64_t>(retry_seconds, 1));
+            client.output =
+                cloudshield::http::serializeHttpResponse(response);
+            client.sent = 0;
+            client.response_ready = true;
+            client.request_started.reset();
+            client.last_activity = Clock::now();
+            return;
+        }
+
+        const auto access =
+            cloudshield::security::authorizeRequest(
+                result.request,
+                config.authentication
+            );
+        if (access.status !=
+            cloudshield::security::AccessStatus::Allowed) {
+            const bool forbidden =
+                access.status ==
+                cloudshield::security::AccessStatus::Forbidden;
+            logSecurityEvent(
+                forbidden ? "authorization-failure" : "authentication-failure",
+                client.peer_ip,
+                access.reason
+            );
+            cloudshield::http::HttpResponse response =
+                cloudshield::http::makeErrorResponse(
+                    forbidden ? 403 : 401,
+                    forbidden
+                        ? "CloudShield: access forbidden.\n"
+                        : "CloudShield: authentication required.\n"
+                );
+            response.headers["Cache-Control"] = "no-store";
+            if (config.authentication.mode ==
+                    cloudshield::security::AuthenticationMode::Jwt ||
+                config.authentication.mode ==
+                    cloudshield::security::AuthenticationMode::ApiKeyOrJwt) {
+                response.headers["WWW-Authenticate"] = "Bearer";
+            }
             client.output =
                 cloudshield::http::serializeHttpResponse(response);
             client.sent = 0;

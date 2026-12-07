@@ -1,3 +1,5 @@
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
 add_executable(cloudshield
     src/core/main.cpp
     src/network/tcp_server.cpp
@@ -8,12 +10,16 @@ add_executable(cloudshield
     src/proxy/backend_response.cpp
     src/security/token_bucket.cpp
     src/security/ipv4_access_control.cpp
+    src/security/authentication.cpp
+    src/security/jwt.cpp
 )
 
 target_include_directories(cloudshield
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+target_link_libraries(cloudshield PRIVATE OpenSSL::Crypto)
 
 add_executable(http_request_test
     tests/unit/http_request_test.cpp
@@ -106,6 +112,39 @@ target_include_directories(ipv4_access_control_test
 add_test(
     NAME Ipv4AccessControlTests
     COMMAND ipv4_access_control_test
+)
+
+add_executable(authentication_test
+    tests/unit/authentication_test.cpp
+    src/security/authentication.cpp
+    src/security/jwt.cpp
+    src/http/http_request.cpp
+)
+
+target_include_directories(authentication_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(authentication_test PRIVATE OpenSSL::Crypto)
+
+add_test(
+    NAME AuthenticationTests
+    COMMAND authentication_test
+)
+
+add_executable(jwt_test
+    tests/unit/jwt_test.cpp
+    src/security/jwt.cpp
+)
+target_include_directories(jwt_test
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(jwt_test PRIVATE OpenSSL::Crypto)
+
+add_test(
+    NAME JwtVerificationTests
+    COMMAND jwt_test
 )
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)

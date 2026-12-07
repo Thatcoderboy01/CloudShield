@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 
 import os
+import base64
+import hashlib
+import hmac
+import json
 import select
 import signal
 import socket
@@ -13,6 +17,28 @@ import unittest
 
 
 REQUEST = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+AUTH_ENVIRONMENT_NAMES = (
+    "CLOUDSHIELD_API_KEY",
+    "CLOUDSHIELD_ADMIN_API_KEY",
+    "CLOUDSHIELD_DEVELOPER_API_KEY",
+    "CLOUDSHIELD_VIEWER_API_KEY",
+    "CLOUDSHIELD_JWT_SECRET",
+)
+
+
+def signed_jwt(secret, claims, algorithm="HS256"):
+    encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=")
+    header = encode(
+        json.dumps({"alg": algorithm, "typ": "JWT"}, separators=(",", ":")).encode()
+    )
+    payload = encode(json.dumps(claims, separators=(",", ":")).encode())
+    signing_input = header + b"." + payload
+    signature = hmac.new(
+        secret.encode("ascii"),
+        signing_input,
+        hashlib.sha256,
+    ).digest()
+    return signing_input.decode("ascii") + "." + encode(signature).decode("ascii")
 
 
 def read_request(connection):
@@ -39,6 +65,7 @@ class FakeBackend:
         self.condition = threading.Condition()
         self.accepted = 0
         self.closed = 0
+        self.requests = []
         self.errors = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -63,6 +90,7 @@ class FakeBackend:
                     if not request:
                         raise AssertionError("gateway sent no backend request")
                     with self.condition:
+                        self.requests.append(request)
                         self.accepted += 1
                         self.condition.notify_all()
                     self.handler(connection)
@@ -108,8 +136,13 @@ class ConnectBacklogBlocker:
 
 
 class Gateway:
-    def __init__(self, executable, backend_port, options=None):
+    def __init__(self, executable, backend_port, options=None, environment=None):
         options = options or {}
+        process_environment = os.environ.copy()
+        if environment:
+            for name in AUTH_ENVIRONMENT_NAMES:
+                process_environment.pop(name, None)
+            process_environment.update(environment)
         self.process = subprocess.Popen(
             [
                 executable,
@@ -133,6 +166,7 @@ class Gateway:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=process_environment,
         )
 
         self.output = ""
@@ -214,9 +248,14 @@ class NetworkLifecycleTests(unittest.TestCase):
     def setUpClass(cls):
         cls.executable = os.path.abspath(sys.argv[1])
 
-    def launch(self, backend, **options):
+    def launch(self, backend, environment=None, **options):
         self.addCleanup(backend.stop)
-        gateway = Gateway(self.executable, backend.port, options)
+        gateway = Gateway(
+            self.executable,
+            backend.port,
+            options,
+            environment,
+        )
         self.addCleanup(gateway.stop)
         self.assertEqual(gateway.baseline_epoll_count, 2)
         return gateway
@@ -586,6 +625,277 @@ class NetworkLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("Invalid gateway configuration", result.stderr)
+
+    def test_authentication_modes_require_runtime_secrets(self):
+        environment = os.environ.copy()
+        for name in AUTH_ENVIRONMENT_NAMES:
+            environment.pop(name, None)
+
+        for mode in ("api-key", "jwt"):
+            result = subprocess.run(
+                [
+                    self.executable,
+                    "--listen-address",
+                    "127.0.0.1",
+                    "--listen-port",
+                    "0",
+                    "--auth-mode",
+                    mode,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Invalid gateway configuration", result.stderr)
+            self.assertNotIn("LISTENING_PORT=", result.stdout)
+
+    def test_api_key_authentication_public_route_and_backend_header_stripping(self):
+        key = "test-api-key-0123456789abcdef0123456789"
+        admin_key = "test-admin-api-key-0123456789abcdef"
+
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond, expected_connections=2)
+        gateway = self.launch(
+            backend,
+            environment={
+                "CLOUDSHIELD_API_KEY": key,
+                "CLOUDSHIELD_ADMIN_API_KEY": admin_key,
+            },
+            **{
+                "--auth-mode": "api-key",
+                "--route-role": "/api/admin=admin",
+            },
+        )
+
+        for headers in (
+            b"",
+            b"X-API-Key: invalid\r\n",
+            b"X-API-Key: invalid key\r\n",
+            b"X-API-Key: " + key.encode("ascii") + b"\r\n"
+            b"x-api-key: " + key.encode("ascii") + b"\r\n",
+        ):
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+                + headers
+                + b"\r\n"
+            )
+            response = self.read_response(client)
+            client.close()
+            self.assertTrue(response.startswith(b"HTTP/1.1 401 Unauthorized\r\n"))
+            self.assertIn(b"Cache-Control: no-store\r\n", response)
+            self.wait_for_released_resources(gateway)
+
+        public = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        public.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        public_response = self.read_response(public)
+        public.close()
+        self.assertTrue(public_response.startswith(b"HTTP/1.1 200 OK\r\n"))
+
+        authenticated = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        authenticated.sendall(
+            b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-API-Key: " + key.encode("ascii") + b"\r\n\r\n"
+        )
+        self.assertTrue(backend.wait_for("accepted", 1), backend.errors)
+        authenticated_response = self.read_response(authenticated)
+        authenticated.close()
+        self.assertTrue(
+            authenticated_response.startswith(b"HTTP/1.1 200 OK\r\n")
+        )
+        self.assertIn(b"X-Content-Type-Options: nosniff\r\n", authenticated_response)
+        self.assertIn(b"Referrer-Policy: no-referrer\r\n", authenticated_response)
+        self.assertEqual(len(backend.requests), 1)
+        self.assertNotIn(b"X-API-Key:", backend.requests[0])
+        self.wait_for_released_resources(gateway)
+
+        roleless = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        roleless.sendall(
+            b"GET /api/admin/users HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-API-Key: " + key.encode("ascii") + b"\r\n\r\n"
+        )
+        forbidden = self.read_response(roleless)
+        roleless.close()
+        self.assertTrue(forbidden.startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+        self.wait_for_released_resources(gateway)
+
+        administrator = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        administrator.sendall(
+            b"GET /api/admin/users HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-API-Key: " + admin_key.encode("ascii") + b"\r\n\r\n"
+        )
+        self.assertTrue(backend.wait_for("accepted", 2), backend.errors)
+        admin_response = self.read_response(administrator)
+        administrator.close()
+        self.assertTrue(admin_response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(len(backend.requests), 2)
+        self.assertNotIn(b"X-API-Key:", backend.requests[1])
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(key, gateway.output)
+        self.assertNotIn(admin_key, gateway.output)
+
+    def test_gateway_strips_api_key_and_authorization_when_auth_is_disabled(self):
+
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond)
+        gateway = self.launch(backend)
+        client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        client.sendall(
+            b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-API-Key: 0123456789abcdef0123456789abcdef\r\n"
+            b"Authorization: Bearer sensitive-token\r\n\r\n"
+        )
+        self.assertTrue(backend.wait_for("accepted", 1), backend.errors)
+        response = self.read_response(client)
+        client.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(len(backend.requests), 1)
+        self.assertNotIn(b"X-API-Key:", backend.requests[0])
+        self.assertNotIn(b"Authorization:", backend.requests[0])
+        self.wait_for_released_resources(gateway)
+
+    def test_jwt_authentication_and_bearer_header_stripping(self):
+        secret = "jwt-integration-secret-with-at-least-32-bytes"
+        now = int(time.time())
+        claims = {
+            "iss": "cloudshield-integration",
+            "aud": ["cloudshield-api"],
+            "iat": now,
+            "nbf": now - 1,
+            "exp": now + 60,
+            "roles": ["viewer"],
+        }
+        token = signed_jwt(secret, claims)
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond)
+        gateway = self.launch(
+            backend,
+            environment={"CLOUDSHIELD_JWT_SECRET": secret},
+            **{
+                "--auth-mode": "jwt",
+                "--jwt-issuer": "cloudshield-integration",
+                "--jwt-audience": "cloudshield-api",
+                "--route-role": "/api/admin=admin,/api/hello=viewer",
+            },
+        )
+
+        for authorization in (
+            None,
+            b"Bearer",
+            b"Basic " + token.encode("ascii"),
+            b"Bearer " + token[:-1].encode("ascii") + b"A",
+        ):
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            header = (
+                b""
+                if authorization is None
+                else b"Authorization: " + authorization + b"\r\n"
+            )
+            client.sendall(
+                b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+                + header
+                + b"\r\n"
+            )
+            response = self.read_response(client)
+            client.close()
+            self.assertTrue(response.startswith(b"HTTP/1.1 401 Unauthorized\r\n"))
+            self.assertIn(b"WWW-Authenticate: Bearer\r\n", response)
+            self.assertIn(b"Cache-Control: no-store\r\n", response)
+            self.wait_for_released_resources(gateway)
+
+        duplicate_auth = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        duplicate_auth.sendall(
+            b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer " + token.encode("ascii") + b"\r\n"
+            b"authorization: Bearer " + token.encode("ascii") + b"\r\n\r\n"
+        )
+        duplicate_response = self.read_response(duplicate_auth)
+        duplicate_auth.close()
+        self.assertTrue(
+            duplicate_response.startswith(b"HTTP/1.1 401 Unauthorized\r\n")
+        )
+        self.wait_for_released_resources(gateway)
+
+        public = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        public.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertTrue(
+            self.read_response(public).startswith(b"HTTP/1.1 200 OK\r\n")
+        )
+        public.close()
+
+        insufficient_role = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        insufficient_role.sendall(
+            b"GET /api/admin/users HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer " + token.encode("ascii") + b"\r\n\r\n"
+        )
+        forbidden = self.read_response(insufficient_role)
+        insufficient_role.close()
+        self.assertTrue(forbidden.startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+        self.assertIn(b"Cache-Control: no-store\r\n", forbidden)
+
+        authenticated = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        authenticated.sendall(
+            b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer " + token.encode("ascii") + b"\r\n\r\n"
+        )
+        self.assertTrue(backend.wait_for("accepted", 1), backend.errors)
+        response = self.read_response(authenticated)
+        authenticated.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(len(backend.requests), 1)
+        self.assertNotIn(b"Authorization:", backend.requests[0])
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(token, gateway.output)
 
     def test_client_resets_release_pending_backend_repeatedly(self):
         def wait_for_eof(connection):

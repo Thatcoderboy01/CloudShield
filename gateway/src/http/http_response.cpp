@@ -98,12 +98,25 @@ std::string serializeHttpResponse(const HttpResponse& response) {
             has_content_type = true;
         }
 
+        const bool authentication_response =
+            response.status_code == 401 || response.status_code == 403;
+        if (lower_name == "x-content-type-options" ||
+            lower_name == "referrer-policy" ||
+            (authentication_response && lower_name == "cache-control")) {
+            continue;
+        }
+
         output << name << ": " << value << "\r\n";
     }
 
     if (!has_content_type) {
         output << "Content-Type: "
                << response.content_type << "\r\n";
+    }
+    output << "X-Content-Type-Options: nosniff\r\n";
+    output << "Referrer-Policy: no-referrer\r\n";
+    if (response.status_code == 401 || response.status_code == 403) {
+        output << "Cache-Control: no-store\r\n";
     }
 
     output << "Content-Length: "

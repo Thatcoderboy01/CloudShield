@@ -8,6 +8,8 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -114,6 +116,34 @@ std::vector<std::string> parseAddressList(std::string_view value) {
     return addresses;
 }
 
+bool parseRouteRoles(
+    std::string_view value,
+    std::vector<cloudshield::security::RouteRoleRequirement>& roles
+) {
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find(',', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        const std::string_view entry = value.substr(position, end - position);
+        const std::size_t equals = entry.find('=');
+        if (equals == std::string_view::npos || equals == 0 ||
+            equals + 1 == entry.size() ||
+            entry.find('=', equals + 1) != std::string_view::npos) {
+            return false;
+        }
+        roles.push_back({
+            std::string(entry.substr(0, equals)),
+            std::string(entry.substr(equals + 1))
+        });
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return !roles.empty();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -137,7 +167,16 @@ int main(int argc, char* argv[]) {
                    "[--rate-per-second N] [--rate-burst N] "
                    "[--rate-max-entries N] [--rate-entry-ttl-ms N] "
                    "[--ip-filter-mode off|allow|block] "
-                   "[--ip-filter-addresses IPv4[,IPv4...]]\n";
+                   "[--ip-filter-addresses IPv4[,IPv4...]] "
+                   "[--auth-mode off|api-key|jwt|either] "
+                   "[--auth-protected-routes /api/[,/path/]] "
+                   "[--auth-public-routes /health[,/path]] "
+                   "[--route-role /admin=admin,/dev=developer] "
+                   "[--jwt-issuer ISSUER] [--jwt-audience AUDIENCE] "
+                   "[--jwt-clock-skew-seconds N] [--jwt-max-token-bytes N]\n"
+                   "Secrets are read from CLOUDSHIELD_API_KEY, "
+                   "CLOUDSHIELD_{ADMIN,DEVELOPER,VIEWER}_API_KEY, and "
+                   "CLOUDSHIELD_JWT_SECRET (minimum 32 bytes).\n";
             return 0;
         }
 
@@ -238,9 +277,85 @@ int main(int argc, char* argv[]) {
             config.ip_filter_mode = value;
         } else if (option == "--ip-filter-addresses") {
             config.ip_filter_addresses = parseAddressList(value);
+        } else if (option == "--auth-mode") {
+            try {
+                config.authentication.mode =
+                    cloudshield::security::parseAuthenticationMode(value);
+            } catch (const std::invalid_argument& error) {
+                std::cerr << error.what() << '\n';
+                return 2;
+            }
+        } else if (option == "--auth-protected-routes") {
+            config.authentication.protected_routes =
+                parseAddressList(value);
+        } else if (option == "--auth-public-routes") {
+            config.authentication.public_routes =
+                parseAddressList(value);
+        } else if (option == "--route-role") {
+            std::vector<cloudshield::security::RouteRoleRequirement> roles;
+            if (!parseRouteRoles(value, roles)) {
+                std::cerr << "Invalid route role mapping\n";
+                return 2;
+            }
+            config.authentication.route_roles.insert(
+                config.authentication.route_roles.end(),
+                roles.begin(),
+                roles.end()
+            );
+        } else if (option == "--jwt-issuer") {
+            config.authentication.jwt.issuer = value;
+        } else if (option == "--jwt-audience") {
+            config.authentication.jwt.audience = value;
+        } else if (option == "--jwt-clock-skew-seconds") {
+            std::size_t parsed = 0;
+            if (!parseSize(value, parsed) ||
+                parsed > static_cast<std::size_t>(
+                             std::numeric_limits<std::chrono::seconds::rep>::max()
+                         )) {
+                std::cerr << "Invalid JWT clock-skew duration\n";
+                return 2;
+            }
+            config.authentication.jwt.clock_skew =
+                std::chrono::seconds(parsed);
+        } else if (option == "--jwt-max-token-bytes") {
+            if (!parseSize(value, config.authentication.jwt.max_token_bytes)) {
+                std::cerr << "Invalid JWT token size limit\n";
+                return 2;
+            }
         } else {
             std::cerr << "Unknown option: " << option << '\n';
             return 2;
+        }
+    }
+
+    const auto auth_mode = config.authentication.mode;
+    if (auth_mode == cloudshield::security::AuthenticationMode::ApiKey ||
+        auth_mode ==
+            cloudshield::security::AuthenticationMode::ApiKeyOrJwt) {
+        if (const char* api_key = std::getenv("CLOUDSHIELD_API_KEY");
+            api_key != nullptr && *api_key != '\0') {
+            config.authentication.api_keys.push_back({api_key, {}});
+        }
+        for (const auto& [environment_name, role] :
+             std::vector<std::pair<const char*, const char*>>{
+                 {"CLOUDSHIELD_ADMIN_API_KEY", "admin"},
+                 {"CLOUDSHIELD_DEVELOPER_API_KEY", "developer"},
+                 {"CLOUDSHIELD_VIEWER_API_KEY", "viewer"}}) {
+            if (const char* api_key = std::getenv(environment_name);
+                api_key != nullptr && *api_key != '\0') {
+                config.authentication.api_keys.push_back({
+                    api_key,
+                    {role}
+                });
+            }
+        }
+    }
+    if (auth_mode == cloudshield::security::AuthenticationMode::Jwt ||
+        auth_mode ==
+            cloudshield::security::AuthenticationMode::ApiKeyOrJwt) {
+        if (const char* jwt_secret = std::getenv("CLOUDSHIELD_JWT_SECRET");
+            jwt_secret != nullptr && *jwt_secret != '\0') {
+            config.authentication.jwt.secret = jwt_secret;
         }
     }
 

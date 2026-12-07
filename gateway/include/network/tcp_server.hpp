@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "security/authentication.hpp"
+
 struct TcpServerConfig {
     std::string listen_address = "0.0.0.0";
     std::uint16_t listen_port = 8080;
@@ -27,6 +29,7 @@ struct TcpServerConfig {
     std::chrono::milliseconds rate_limit_entry_ttl{300'000};
     std::string ip_filter_mode = "off";
     std::vector<std::string> ip_filter_addresses;
+    cloudshield::security::AuthenticationConfig authentication;
 };
 
 int runTcpServer(const TcpServerConfig& config = {});

@@ -4,6 +4,7 @@ CloudShield is a Linux C++20 HTTP gateway using non-blocking sockets and an
 `epoll` event loop. It handles `/health` locally and forwards `/api/*` to the
 configured IPv4 backend. Connections use one HTTP request per connection and
 are closed after the response; keep-alive and pipelining are not supported.
+OpenSSL Crypto is required for API-key comparisons and JWT verification.
 
 ## Build and test
 
@@ -43,6 +44,14 @@ command-line options. The defaults are:
 | `--rate-entry-ttl-ms` | `300000` | Inactive token bucket expiration |
 | `--ip-filter-mode` | `off` | `off`, `allow`, or `block` |
 | `--ip-filter-addresses` | empty | Comma-separated exact IPv4 addresses |
+| `--auth-mode` | `off` | `off`, `api-key`, `jwt`, or `either` |
+| `--auth-protected-routes` | `/api/` | Comma-separated protected path prefixes |
+| `--auth-public-routes` | `/health` | Comma-separated public path prefixes; takes precedence |
+| `--route-role` | none | Comma-separated `path-prefix=role` rules |
+| `--jwt-issuer` | unset | Required `iss` claim when configured |
+| `--jwt-audience` | unset | Required matching `aud` value when configured |
+| `--jwt-clock-skew-seconds` | `30` | JWT time-claim tolerance, maximum 3600 seconds |
+| `--jwt-max-token-bytes` | `8192` | Maximum compact JWT size, maximum 65,536 bytes |
 
 `--client-send-buffer-bytes` optionally sets `SO_SNDBUF` on accepted sockets;
 zero leaves the OS default. Use `--help` to display available options. Timeout
@@ -93,6 +102,76 @@ addresses only. Entries must be valid exact IPv4 addresses; CIDR and IPv6 are
 not implemented. Filtering uses the socket peer address and ignores
 forwarding headers.
 
+## Authentication and authorization
+
+Authentication is disabled by default to preserve existing deployments. Enable
+API-key authentication with a secret supplied at runtime (do not put keys in
+source code or command-line arguments):
+
+```sh
+export CLOUDSHIELD_API_KEY="$(openssl rand -hex 32)"
+build/gateway/cloudshield --auth-mode api-key
+```
+
+`CLOUDSHIELD_API_KEY` creates a roleless API key. For trusted server-side role
+assignments, configure one or more of `CLOUDSHIELD_ADMIN_API_KEY`,
+`CLOUDSHIELD_DEVELOPER_API_KEY`, and `CLOUDSHIELD_VIEWER_API_KEY`. Each value
+must contain between 32 and 4096 bytes. A roleless key can access protected
+routes with no role requirement, but receives `403 Forbidden` on routes
+requiring a role. Duplicate configured keys and weak keys fail startup
+validation.
+
+JWT verification uses OpenSSL HMAC-SHA256 (`HS256`) and requires a 32-to-4096
+byte secret from `CLOUDSHIELD_JWT_SECRET`:
+
+```sh
+export CLOUDSHIELD_JWT_SECRET="$(openssl rand -hex 32)"
+build/gateway/cloudshield \
+  --auth-mode jwt \
+  --jwt-issuer cloudshield \
+  --jwt-audience cloudshield-api
+```
+
+The gateway does not issue tokens. A token must have exactly three canonical
+base64url segments, an `alg` of exactly `HS256`, and a JSON object header with
+only `alg` and optional `typ: JWT`. The payload must be a valid JSON object
+with numeric `exp` and `iat`; `nbf` is optional. Time checks use wall-clock
+time with the configured skew. Configured issuer and audience values must
+match `iss` and `aud`. JWT roles can be a `role` string or a `roles` array and
+are limited to `admin`, `developer`, and `viewer`. Duplicate JSON members,
+unsupported JOSE header fields, malformed encodings, oversized tokens, invalid
+signatures, and unsupported algorithms are rejected.
+
+`--auth-mode either` accepts either an API key or a JWT, but rejects a request
+that supplies both. `/api/` is protected by default. `/health` is public and
+does not require a credential, even if a broader protected prefix is configured.
+Other public path prefixes take precedence over protected prefixes. Route-role
+rules also make their paths protected; when rules overlap, the most specific
+matching prefix determines the required role:
+
+```sh
+build/gateway/cloudshield \
+  --auth-mode jwt \
+  --route-role /api/admin=admin,/api/dev=developer,/api=viewer
+```
+
+Authenticated principals without the required role receive `403`; missing,
+malformed, or invalid credentials receive `401`. API keys are verified by
+hashing candidate and configured values with OpenSSL SHA-256 and comparing
+fixed-size digests with `CRYPTO_memcmp`. Integration verifies match/mismatch
+behavior; timing measurements are not used as a flaky unit-test assertion.
+The gateway does not log credentials or forward `X-API-Key`, `Authorization`,
+or proxy-authorization headers to the backend. Gateway responses include
+`X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`;
+authentication failures use `Cache-Control: no-store`. Bearer-authentication
+modes also return a `WWW-Authenticate: Bearer` challenge.
+
+Environment variables are runtime configuration, not an encrypted secret
+store. Restrict process access and use the deployment platform's secret
+injection facility. Authentication does not encrypt traffic: TLS termination
+is out of scope, so do not expose credentials over an untrusted network without
+a separately configured TLS-terminating trusted boundary.
+
 ## Reliability and limits
 
 The event loop uses monotonic deadlines for client inactivity, backend connect
@@ -116,6 +195,8 @@ exact IPv4 matching only. There is no trusted-proxy identity handling.
 
 The CTest suite includes parser and policy unit tests and local integration
 tests for connection limits, request-size limits, timeouts, rate limiting,
-IPv4 filtering, backend failures, partial I/O, and cleanup. Integration tests
-bind dynamically allocated ports and do not require external network access.
+IPv4 filtering, API-key and JWT authentication, role enforcement, security
+headers, backend credential stripping, backend failures, partial I/O, and
+cleanup. Integration tests bind dynamically allocated ports and do not require
+external network access.
 *** End Patch

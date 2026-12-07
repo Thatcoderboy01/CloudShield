@@ -308,6 +308,7 @@ ParseResult parseHttpRequest(
         );
 
         if (!inserted) {
+            request.duplicate_headers.insert(key);
             it->second += ", ";
             it->second.append(value);
         }

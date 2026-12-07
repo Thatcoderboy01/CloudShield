@@ -119,6 +119,37 @@ void testErrorResponseConnectionClose() {
     );
 }
 
+void testSecurityHeaders() {
+    auto response =
+        cloudshield::http::makeErrorResponse(401, "Unauthorized");
+    response.headers["X-Content-Type-Options"] = "unsafe";
+    response.headers["Referrer-Policy"] = "unsafe";
+    response.headers["Cache-Control"] = "public, max-age=3600";
+    const std::string result =
+        cloudshield::http::serializeHttpResponse(response);
+
+    expect(
+        result.find("X-Content-Type-Options: nosniff\r\n") !=
+            std::string::npos,
+        "Gateway adds nosniff response header"
+    );
+    expect(
+        result.find("Referrer-Policy: no-referrer\r\n") !=
+            std::string::npos,
+        "Gateway adds Referrer-Policy response header"
+    );
+    expect(
+        result.find("Cache-Control: no-store\r\n") !=
+            std::string::npos,
+        "Authentication response is not cacheable"
+    );
+    expect(
+        result.find("unsafe") == std::string::npos &&
+            result.find("Cache-Control: public") == std::string::npos,
+        "Backend cannot override gateway authentication security headers"
+    );
+}
+
 }  // namespace
 
 int main() {
@@ -127,6 +158,7 @@ int main() {
     testContentLength();
     testHeadersAndBody();
     testErrorResponseConnectionClose();
+    testSecurityHeaders();
 
     std::cout << "\nResults: "
               << tests_passed << " passed, "

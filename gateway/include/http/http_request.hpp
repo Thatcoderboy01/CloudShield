@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace cloudshield::http {
 
@@ -26,6 +27,7 @@ struct HttpRequest {
     std::string target;
     std::string version;
     std::unordered_map<std::string, std::string> headers;
+    std::unordered_set<std::string> duplicate_headers;
     std::string body;
 };
 

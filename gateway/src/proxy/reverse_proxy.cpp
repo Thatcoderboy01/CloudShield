@@ -93,6 +93,8 @@ std::string buildBackendRequest(
     static const std::unordered_set<std::string> blocked = {
         "connection",
         "keep-alive",
+        "authorization",
+        "x-api-key",
         "proxy-authenticate",
         "proxy-authorization",
         "te",
