@@ -1,4 +1,37 @@
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+option(
+    CLOUDSHIELD_FETCH_NLOHMANN_JSON
+    "Fetch the pinned nlohmann/json release when no system package is available"
+    OFF
+)
+option(
+    CLOUDSHIELD_BUILD_JWT_FUZZER
+    "Build the optional libFuzzer JWT verification target (Clang only)"
+    OFF
+)
+
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
+find_package(nlohmann_json 3.11 CONFIG QUIET)
+if(NOT TARGET nlohmann_json::nlohmann_json)
+    if(CLOUDSHIELD_FETCH_NLOHMANN_JSON)
+        include(FetchContent)
+        FetchContent_Declare(
+            nlohmann_json
+            URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+            URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+        )
+        FetchContent_MakeAvailable(nlohmann_json)
+    else()
+        message(FATAL_ERROR
+            "nlohmann_json >= 3.11 is required. Install the system package, "
+            "or opt in to the pinned download with "
+            "-DCLOUDSHIELD_FETCH_NLOHMANN_JSON=ON."
+        )
+    endif()
+endif()
 
 add_executable(cloudshield
     src/core/main.cpp
@@ -19,7 +52,10 @@ target_include_directories(cloudshield
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(cloudshield PRIVATE OpenSSL::Crypto)
+target_link_libraries(
+    cloudshield
+    PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+)
 
 add_executable(http_request_test
     tests/unit/http_request_test.cpp
@@ -125,7 +161,10 @@ target_include_directories(authentication_test
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(authentication_test PRIVATE OpenSSL::Crypto)
+target_link_libraries(
+    authentication_test
+    PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+)
 
 add_test(
     NAME AuthenticationTests
@@ -140,11 +179,32 @@ target_include_directories(jwt_test
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(jwt_test PRIVATE OpenSSL::Crypto)
+target_link_libraries(
+    jwt_test
+    PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+)
 
 add_test(
     NAME JwtVerificationTests
     COMMAND jwt_test
+)
+
+add_executable(jwt_revocation_test
+    tests/unit/jwt_revocation_test.cpp
+    src/security/jwt.cpp
+)
+target_include_directories(
+    jwt_revocation_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(
+    jwt_revocation_test
+    PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+)
+
+add_test(
+    NAME JwtRevocationTests
+    COMMAND jwt_revocation_test
 )
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -161,3 +221,30 @@ set_tests_properties(
     NetworkLifecycleIntegration
     PROPERTIES TIMEOUT 90
 )
+
+if(CLOUDSHIELD_BUILD_JWT_FUZZER)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR
+            "CLOUDSHIELD_BUILD_JWT_FUZZER requires a Clang compiler with libFuzzer."
+        )
+    endif()
+
+    add_executable(
+        jwt_fuzz
+        tests/fuzz/jwt_fuzz.cpp
+        src/security/jwt.cpp
+    )
+    target_include_directories(
+        jwt_fuzz
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(
+        jwt_fuzz
+        PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+    )
+    target_compile_options(
+        jwt_fuzz
+        PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer
+    )
+    target_link_options(jwt_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
+endif()

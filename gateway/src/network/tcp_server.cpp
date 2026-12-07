@@ -552,6 +552,7 @@ void processHttpRequest(
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
     std::uint64_t& next_token,
     cloudshield::security::TokenBucketLimiter& rate_limiter,
+    cloudshield::security::JwtRevocationStore& jwt_revocations,
     const TcpServerConfig& config
 ) {
     if (!client.request_started) {
@@ -662,7 +663,8 @@ void processHttpRequest(
         const auto access =
             cloudshield::security::authorizeRequest(
                 result.request,
-                config.authentication
+                config.authentication,
+                &jwt_revocations
             );
         if (access.status !=
             cloudshield::security::AccessStatus::Allowed) {
@@ -1106,6 +1108,31 @@ int runTcpServer(const TcpServerConfig& config) {
         config.rate_limit_max_entries,
         config.rate_limit_entry_ttl
     );
+    cloudshield::security::JwtRevocationStore jwt_revocations(
+        config.authentication.jwt.revocation_capacity
+    );
+    const long double now_unix_seconds =
+        std::chrono::duration<long double>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count();
+    for (const cloudshield::security::RevokedJwt& token :
+         config.authentication.jwt.revoked_tokens) {
+        const auto status = jwt_revocations.revoke(
+            token.jti,
+            token.expires_at_unix_seconds +
+                static_cast<long double>(
+                    config.authentication.jwt.clock_skew.count()
+                ),
+            now_unix_seconds
+        );
+        if (status !=
+                cloudshield::security::JwtRevocationStatus::Added &&
+            status !=
+                cloudshield::security::JwtRevocationStatus::Expired) {
+            std::cerr << "Invalid JWT revocation configuration\n";
+            return 2;
+        }
+    }
 
     int server_fd = socket(
         AF_INET,
@@ -1549,6 +1576,7 @@ int runTcpServer(const TcpServerConfig& config) {
                             registrations,
                             next_token,
                             rate_limiter,
+                            jwt_revocations,
                             config
                         );
 
@@ -1607,6 +1635,7 @@ int runTcpServer(const TcpServerConfig& config) {
                             registrations,
                             next_token,
                             rate_limiter,
+                            jwt_revocations,
                             config
                         );
                     }

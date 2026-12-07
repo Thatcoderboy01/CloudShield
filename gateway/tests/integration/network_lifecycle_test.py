@@ -23,13 +23,18 @@ AUTH_ENVIRONMENT_NAMES = (
     "CLOUDSHIELD_DEVELOPER_API_KEY",
     "CLOUDSHIELD_VIEWER_API_KEY",
     "CLOUDSHIELD_JWT_SECRET",
+    "CLOUDSHIELD_JWT_KEYS",
+    "CLOUDSHIELD_JWT_REVOKED",
 )
 
 
-def signed_jwt(secret, claims, algorithm="HS256"):
+def signed_jwt(secret, claims, algorithm="HS256", kid=None):
     encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=")
+    header_value = {"alg": algorithm, "typ": "JWT"}
+    if kid is not None:
+        header_value["kid"] = kid
     header = encode(
-        json.dumps({"alg": algorithm, "typ": "JWT"}, separators=(",", ":")).encode()
+        json.dumps(header_value, separators=(",", ":")).encode()
     )
     payload = encode(json.dumps(claims, separators=(",", ":")).encode())
     signing_input = header + b"." + payload
@@ -652,6 +657,143 @@ class NetworkLifecycleTests(unittest.TestCase):
             self.assertIn("Invalid gateway configuration", result.stderr)
             self.assertNotIn("LISTENING_PORT=", result.stdout)
 
+    def test_jwt_runtime_key_configuration_is_validated(self):
+        strong_secret = "startup-validation-secret-at-least-32-bytes"
+        invalid_configurations = (
+            {
+                "CLOUDSHIELD_JWT_KEYS":
+                    f"same={strong_secret},same={strong_secret}",
+            },
+            {
+                "CLOUDSHIELD_JWT_KEYS": f"weak=short",
+            },
+            {
+                "CLOUDSHIELD_JWT_SECRET": strong_secret,
+                "CLOUDSHIELD_JWT_KEYS": f"key={strong_secret}",
+            },
+            {
+                "CLOUDSHIELD_JWT_SECRET": strong_secret,
+                "CLOUDSHIELD_JWT_REVOKED": "token-id:1900000000",
+            },
+        )
+        for configured_values in invalid_configurations:
+            environment = os.environ.copy()
+            for name in AUTH_ENVIRONMENT_NAMES:
+                environment.pop(name, None)
+            environment.update(configured_values)
+            result = subprocess.run(
+                [
+                    self.executable,
+                    "--listen-address",
+                    "127.0.0.1",
+                    "--listen-port",
+                    "0",
+                    "--auth-mode",
+                    "jwt",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("LISTENING_PORT=", result.stdout)
+
+    def test_rbac_policies_override_public_prefixes(self):
+        viewer_key = "public-prefix-viewer-key-at-least-32-bytes"
+        admin_key = "public-prefix-admin-key-at-least-32-bytes"
+
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond, expected_connections=3)
+        gateway = self.launch(
+            backend,
+            environment={
+                "CLOUDSHIELD_VIEWER_API_KEY": viewer_key,
+                "CLOUDSHIELD_ADMIN_API_KEY": admin_key,
+            },
+            **{
+                "--auth-mode": "api-key",
+                "--auth-protected-routes": "/",
+                "--auth-public-routes": "/api/",
+                "--route-role": "/api/secure=admin",
+                "--route-method-role":
+                    "DELETE:/api/users=admin",
+            },
+        )
+
+        def send(method, path, key=None):
+            authorization = (
+                b""
+                if key is None
+                else b"X-API-Key: " + key.encode("ascii") + b"\r\n"
+            )
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n".encode(
+                    "ascii"
+                )
+                + authorization
+                + b"\r\n"
+            )
+            response = self.read_response(client)
+            client.close()
+            self.wait_for_released_resources(gateway)
+            return response
+
+        public = send("GET", "/api/open")
+        self.assertTrue(public.startswith(b"HTTP/1.1 200 OK\r\n"))
+
+        self.assertTrue(
+            send("DELETE", "/api/users").startswith(
+                b"HTTP/1.1 401 Unauthorized\r\n"
+            )
+        )
+        self.assertTrue(
+            send("DELETE", "/api/users", viewer_key).startswith(
+                b"HTTP/1.1 403 Forbidden\r\n"
+            )
+        )
+        self.assertTrue(
+            send("PUT", "/api/users", admin_key).startswith(
+                b"HTTP/1.1 403 Forbidden\r\n"
+            )
+        )
+        deleted = send("DELETE", "/api/users", admin_key)
+        self.assertTrue(deleted.startswith(b"HTTP/1.1 200 OK\r\n"))
+
+        self.assertTrue(
+            send("GET", "/api/secure").startswith(
+                b"HTTP/1.1 401 Unauthorized\r\n"
+            )
+        )
+        self.assertTrue(
+            send("GET", "/api/secure", viewer_key).startswith(
+                b"HTTP/1.1 403 Forbidden\r\n"
+            )
+        )
+        secured = send("GET", "/api/secure", admin_key)
+        self.assertTrue(secured.startswith(b"HTTP/1.1 200 OK\r\n"))
+
+        self.assertTrue(
+            send("GET", "/private").startswith(
+                b"HTTP/1.1 401 Unauthorized\r\n"
+            )
+        )
+        health = send("GET", "/health")
+        self.assertTrue(health.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(len(backend.requests), 3)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(viewer_key, gateway.output)
+        self.assertNotIn(admin_key, gateway.output)
+
     def test_api_key_authentication_public_route_and_backend_header_stripping(self):
         key = "test-api-key-0123456789abcdef0123456789"
         admin_key = "test-admin-api-key-0123456789abcdef"
@@ -896,6 +1038,172 @@ class NetworkLifecycleTests(unittest.TestCase):
         self.wait_for_released_resources(gateway)
         self.assertEqual(gateway.stop(), 0)
         self.assertNotIn(token, gateway.output)
+
+    def test_jwt_key_rotation_and_method_specific_rbac(self):
+        old_secret = "jwt-rotation-old-secret-at-least-32-bytes"
+        new_secret = "jwt-rotation-new-secret-at-least-32-bytes"
+        now = int(time.time())
+
+        def token(secret, role, kid=None):
+            return signed_jwt(
+                secret,
+                {
+                    "iat": now,
+                    "exp": now + 60,
+                    "roles": [role],
+                },
+                kid=kid,
+            )
+
+        old_viewer = token(old_secret, "viewer", "old")
+        new_developer = token(new_secret, "developer", "new")
+        new_admin = token(new_secret, "admin", "new")
+        missing_kid = token(old_secret, "admin")
+        unknown_kid = signed_jwt(
+            old_secret,
+            {"iat": now, "exp": now + 60, "roles": ["admin"]},
+            kid="unknown",
+        )
+
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond, expected_connections=6)
+        gateway = self.launch(
+            backend,
+            environment={
+                "CLOUDSHIELD_JWT_KEYS":
+                    f"old={old_secret},new={new_secret}",
+            },
+            **{
+                "--auth-mode": "jwt",
+                "--route-method-role":
+                    "GET:/api/users=viewer|developer|admin,"
+                    "POST:/api/users=developer|admin,"
+                    "PUT:/api/users=developer|admin,"
+                    "PATCH:/api/users=developer|admin,"
+                    "DELETE:/api/users=admin",
+            },
+        )
+
+        def send(method, jwt):
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                f"{method} /api/users HTTP/1.1\r\nHost: localhost\r\n"
+                f"Authorization: Bearer {jwt}\r\n\r\n".encode("ascii")
+            )
+            response = self.read_response(client)
+            client.close()
+            return response
+
+        for method, jwt in (
+            ("GET", old_viewer),
+            ("GET", new_developer),
+            ("POST", new_developer),
+            ("PUT", new_developer),
+            ("PATCH", new_developer),
+            ("DELETE", new_admin),
+        ):
+            response = send(method, jwt)
+            self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+            self.wait_for_released_resources(gateway)
+
+        for method, jwt, status in (
+            ("POST", old_viewer, b"403 Forbidden"),
+            ("DELETE", new_developer, b"403 Forbidden"),
+            ("GET", missing_kid, b"401 Unauthorized"),
+            ("GET", unknown_kid, b"401 Unauthorized"),
+        ):
+            response = send(method, jwt)
+            self.assertTrue(
+                response.startswith(b"HTTP/1.1 " + status + b"\r\n"),
+                response,
+            )
+            self.wait_for_released_resources(gateway)
+
+        self.assertEqual(len(backend.requests), 6)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(old_secret, gateway.output)
+        self.assertNotIn(new_secret, gateway.output)
+
+    def test_jwt_revocation_is_bounded_and_enforced(self):
+        secret = "jwt-revocation-secret-at-least-32-bytes"
+        now = int(time.time())
+        expiration = now + 60.5
+        revoked = signed_jwt(
+            secret,
+            {
+                "iat": now,
+                "exp": expiration,
+                "jti": "revoked-token",
+                "roles": ["viewer"],
+            },
+        )
+        active = signed_jwt(
+            secret,
+            {
+                "iat": now,
+                "exp": expiration,
+                "jti": "active-token",
+                "roles": ["viewer"],
+            },
+        )
+        without_id = signed_jwt(
+            secret,
+            {"iat": now, "exp": expiration, "roles": ["viewer"]},
+        )
+
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond)
+        gateway = self.launch(
+            backend,
+            environment={
+                "CLOUDSHIELD_JWT_SECRET": secret,
+                "CLOUDSHIELD_JWT_REVOKED":
+                    f"revoked-token:{expiration}",
+            },
+            **{
+                "--auth-mode": "jwt",
+                "--jwt-revocation-capacity": 2,
+            },
+        )
+
+        def send(jwt):
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+                b"Authorization: Bearer " + jwt.encode("ascii") + b"\r\n\r\n"
+            )
+            response = self.read_response(client)
+            client.close()
+            return response
+
+        for token in (revoked, without_id):
+            response = send(token)
+            self.assertTrue(
+                response.startswith(b"HTTP/1.1 401 Unauthorized\r\n")
+            )
+            self.wait_for_released_resources(gateway)
+
+        response = send(active)
+        self.assertTrue(backend.wait_for("accepted", 1), backend.errors)
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(len(backend.requests), 1)
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(secret, gateway.output)
 
     def test_client_resets_release_pending_backend_repeatedly(self):
         def wait_for_eof(connection):

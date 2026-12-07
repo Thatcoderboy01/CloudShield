@@ -5,8 +5,16 @@ CloudShield is a Linux C++20 HTTP gateway using non-blocking sockets and an
 configured IPv4 backend. Connections use one HTTP request per connection and
 are closed after the response; keep-alive and pipelining are not supported.
 OpenSSL Crypto is required for API-key comparisons and JWT verification.
+nlohmann/json 3.11 or newer is required for bounded JWT JSON parsing. Normal
+CMake configuration uses the installed package and does not download it.
 
 ## Build and test
+
+On Ubuntu, install the build dependencies first:
+
+```sh
+sudo apt-get install cmake g++ libssl-dev nlohmann-json3-dev python3
+```
 
 From the repository root:
 
@@ -17,6 +25,12 @@ ctest --test-dir build --output-on-failure
 ```
 
 Python 3 is required for the CTest lifecycle/security integration suite.
+For an isolated build without a system nlohmann/json package, CMake can fetch
+the pinned 3.11.3 archive after explicit opt-in:
+
+```sh
+cmake -S . -B build -DCLOUDSHIELD_FETCH_NLOHMANN_JSON=ON
+```
 
 ## Configuration
 
@@ -48,10 +62,12 @@ command-line options. The defaults are:
 | `--auth-protected-routes` | `/api/` | Comma-separated protected path prefixes |
 | `--auth-public-routes` | `/health` | Comma-separated public path prefixes; takes precedence |
 | `--route-role` | none | Comma-separated `path-prefix=role` rules |
+| `--route-method-role` | none | Comma-separated `METHOD:path-prefix=role\|role` policies |
 | `--jwt-issuer` | unset | Required `iss` claim when configured |
 | `--jwt-audience` | unset | Required matching `aud` value when configured |
 | `--jwt-clock-skew-seconds` | `30` | JWT time-claim tolerance, maximum 3600 seconds |
 | `--jwt-max-token-bytes` | `8192` | Maximum compact JWT size, maximum 65,536 bytes |
+| `--jwt-revocation-capacity` | `0` (disabled) | Maximum in-memory revocation entries; maximum 100,000 |
 
 `--client-send-buffer-bytes` optionally sets `SO_SNDBUF` on accepted sockets;
 zero leaves the OS default. Use `--help` to display available options. Timeout
@@ -121,8 +137,9 @@ routes with no role requirement, but receives `403 Forbidden` on routes
 requiring a role. Duplicate configured keys and weak keys fail startup
 validation.
 
-JWT verification uses OpenSSL HMAC-SHA256 (`HS256`) and requires a 32-to-4096
-byte secret from `CLOUDSHIELD_JWT_SECRET`:
+JWT verification uses OpenSSL HMAC-SHA256 (`HS256`) and the maintained
+nlohmann/json parser. Configure one legacy key with a 32-to-4096 byte secret
+from `CLOUDSHIELD_JWT_SECRET`:
 
 ```sh
 export CLOUDSHIELD_JWT_SECRET="$(openssl rand -hex 32)"
@@ -134,20 +151,89 @@ build/gateway/cloudshield \
 
 The gateway does not issue tokens. A token must have exactly three canonical
 base64url segments, an `alg` of exactly `HS256`, and a JSON object header with
-only `alg` and optional `typ: JWT`. The payload must be a valid JSON object
-with numeric `exp` and `iat`; `nbf` is optional. Time checks use wall-clock
-time with the configured skew. Configured issuer and audience values must
-match `iss` and `aud`. JWT roles can be a `role` string or a `roles` array and
-are limited to `admin`, `developer`, and `viewer`. Duplicate JSON members,
-unsupported JOSE header fields, malformed encodings, oversized tokens, invalid
-signatures, and unsupported algorithms are rejected.
+only `alg`, optional `typ: JWT`, and optional `kid`. The payload must be a
+valid JSON object with numeric `exp` and `iat`; `nbf` is optional. Header JSON
+is limited to 4 KiB, claims JSON to 16 KiB, and nesting depth to 32. Time
+checks use wall-clock time with the configured skew. Configured issuer and
+audience values must match `iss` and `aud`. JWT roles can be a `role` string
+or a `roles` array and are limited to `admin`, `developer`, and `viewer`.
+Duplicate JSON members, incorrect claim types, unsupported JOSE header fields,
+malformed encodings, oversized tokens, invalid signatures, and unsupported
+algorithms are rejected. Claims are parsed only after signature verification.
+
+### JWT key rotation
+
+For rotation, configure `CLOUDSHIELD_JWT_KEYS` as comma-separated
+`kid=secret` entries (each secret must contain 32 to 4096 bytes):
+
+```sh
+export CLOUDSHIELD_JWT_KEYS="key-2025=$(openssl rand -hex 32),key-2026=$(openssl rand -hex 32)"
+build/gateway/cloudshield --auth-mode jwt
+```
+
+Tokens signed by one of several configured keys must include the matching
+`kid`; missing and unknown IDs are rejected. With a single configured key,
+`CLOUDSHIELD_JWT_KEYS` entry, `kid` is optional, but if supplied it must
+match. The legacy `CLOUDSHIELD_JWT_SECRET` setting accepts tokens without a
+`kid`. Do not configure both `CLOUDSHIELD_JWT_SECRET` and
+`CLOUDSHIELD_JWT_KEYS`.
+
+To migrate legacy tokens without a `kid`, first configure the old secret as a
+single `CLOUDSHIELD_JWT_KEYS` entry, for example `legacy=<old-secret>`. This
+continues accepting old tokens while the issuer begins adding `kid: "legacy"`.
+Wait until all no-`kid` tokens have expired, then configure both the legacy
+and new keys and switch the issuer to the new `kid`. Retain the old key until
+tokens signed with it have expired; remove it from configuration only after
+that transition window. Never put secrets in command-line arguments or logs.
+
+### JWT revocation
+
+Revocation is disabled by default. When enabled with a positive capacity, all
+accepted JWTs must contain a 1-to-128 character URL-safe `jti` (letters,
+digits, `.`, `_`, or `-`). Preload revoked token IDs through the runtime
+environment as `jti:unix-expiration-seconds` entries:
+
+```sh
+export CLOUDSHIELD_JWT_SECRET="$(openssl rand -hex 32)"
+export CLOUDSHIELD_JWT_REVOKED="stolen-token-id:1900000000"
+build/gateway/cloudshield \
+  --auth-mode jwt \
+  --jwt-revocation-capacity 10000
+```
+
+Entries are bounded by the configured capacity (maximum 100,000) and remain
+revoked through `exp` plus the configured clock-skew allowance, matching the
+JWT validator's acceptance window. Put the JWT's `exp` value in the startup
+list. Invalid or over-capacity startup configuration prevents the gateway
+from listening. The store API reports capacity exhaustion instead of evicting
+an unexpired revocation. `CLOUDSHIELD_JWT_REVOKED` seeds the store at startup;
+there is no remote revocation-management endpoint.
+Revocation state held in memory is not persistent across restarts, so reload
+the configured entries after restart. Runtime callers embedding the store can
+add revocations directly; the current gateway executable exposes no API for
+doing so. The store is unsynchronized for the current single-threaded event
+loop; embedders that access it concurrently must add synchronization.
 
 `--auth-mode either` accepts either an API key or a JWT, but rejects a request
-that supplies both. `/api/` is protected by default. `/health` is public and
-does not require a credential, even if a broader protected prefix is configured.
-Other public path prefixes take precedence over protected prefixes. Route-role
-rules also make their paths protected; when rules overlap, the most specific
-matching prefix determines the required role:
+that supplies both. `/api/` is protected by default. `/health` is public by
+default, including under a broader protected prefix, unless a matching RBAC
+rule or an explicit protected `/health` prefix overrides it.
+
+Authorization precedence is:
+
+1. Any matching path-role or method-role rule requires authentication and
+   authorization, even when a public prefix also matches.
+2. Otherwise, the most-specific matching public or protected prefix decides.
+   The longer prefix wins; a protected prefix wins an equal-length tie.
+3. Exact public/protected prefix conflicts are rejected at startup, except
+   `/health`, where an explicit protected prefix overrides its default public
+   behavior.
+
+This allows a specific public subroute under a protected prefix, for example
+`--auth-protected-routes /api/ --auth-public-routes /api/open`, while RBAC
+rules remain protected even under broad public prefixes. Path-prefix
+route-role rules make their paths protected; when those rules overlap, the
+most-specific matching prefix determines the required role:
 
 ```sh
 build/gateway/cloudshield \
@@ -155,11 +241,30 @@ build/gateway/cloudshield \
   --route-role /api/admin=admin,/api/dev=developer,/api=viewer
 ```
 
-Authenticated principals without the required role receive `403`; missing,
-malformed, or invalid credentials receive `401`. API keys are verified by
-hashing candidate and configured values with OpenSSL SHA-256 and comparing
-fixed-size digests with `CRYPTO_memcmp`. Integration verifies match/mismatch
-behavior; timing measurements are not used as a flaky unit-test assertion.
+Method-specific policies support a set of allowed roles for each method and
+path prefix:
+
+```sh
+build/gateway/cloudshield \
+  --auth-mode jwt \
+  --route-method-role \
+  'GET:/api/users=viewer|developer|admin,POST:/api/users=developer|admin,DELETE:/api/users=admin'
+```
+
+For overlapping policies, the matching policy with the longest path prefix
+wins. At the same prefix length, a method-specific policy takes precedence
+over a path-only `--route-role`. If a method-policy prefix is the most specific
+match but the request method has no rule there, the request receives `403`.
+Within a method rule, the authenticated principal must have at least one of
+the listed roles. Routes matched only by a public prefix bypass authentication
+and role checks; any matching RBAC rule overrides that public prefix.
+Authenticated requests without a required role receive `403`, while missing
+or invalid credentials receive `401`.
+
+API keys are verified by hashing candidate and configured values with
+OpenSSL SHA-256 and comparing fixed-size digests with `CRYPTO_memcmp`.
+Integration verifies match/mismatch behavior; timing measurements are not
+used as a flaky unit-test assertion.
 The gateway does not log credentials or forward `X-API-Key`, `Authorization`,
 or proxy-authorization headers to the backend. Gateway responses include
 `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`;
@@ -199,4 +304,18 @@ IPv4 filtering, API-key and JWT authentication, role enforcement, security
 headers, backend credential stripping, backend failures, partial I/O, and
 cleanup. Integration tests bind dynamically allocated ports and do not require
 external network access.
+
+### Optional JWT fuzz target
+
+With Clang/libFuzzer available, build the optional JWT parser/verifier fuzzer:
+
+```sh
+CC=clang CXX=clang++ cmake -S . -B build-fuzz \
+  -DCLOUDSHIELD_BUILD_JWT_FUZZER=ON \
+  -DCLOUDSHIELD_FETCH_NLOHMANN_JSON=ON
+cmake --build build-fuzz --target jwt_fuzz
+build-fuzz/gateway/jwt_fuzz -runs=1000
+```
+
+The target is disabled by default and is not part of normal builds or CTest.
 *** End Patch

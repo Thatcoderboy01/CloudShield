@@ -1,6 +1,7 @@
 #include "network/tcp_server.hpp"
 
 #include <charconv>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -144,6 +145,129 @@ bool parseRouteRoles(
     return !roles.empty();
 }
 
+bool parseRoleList(
+    std::string_view value,
+    std::vector<std::string>& roles
+) {
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find('|', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        if (end == position) {
+            return false;
+        }
+        roles.emplace_back(value.substr(position, end - position));
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return !roles.empty();
+}
+
+bool parseMethodRouteRoles(
+    std::string_view value,
+    std::vector<cloudshield::security::MethodRouteRoleRequirement>& roles
+) {
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find(',', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        const std::string_view entry = value.substr(position, end - position);
+        const std::size_t colon = entry.find(':');
+        const std::size_t equals = entry.find('=');
+        if (colon == std::string_view::npos || colon == 0 ||
+            equals == std::string_view::npos || equals <= colon + 1 ||
+            equals + 1 == entry.size() ||
+            entry.find('=', equals + 1) != std::string_view::npos) {
+            return false;
+        }
+
+        cloudshield::security::MethodRouteRoleRequirement requirement;
+        requirement.method = entry.substr(0, colon);
+        requirement.path_prefix =
+            entry.substr(colon + 1, equals - colon - 1);
+        if (!parseRoleList(entry.substr(equals + 1), requirement.roles)) {
+            return false;
+        }
+        roles.push_back(std::move(requirement));
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return !roles.empty();
+}
+
+bool parseJwtKeys(
+    std::string_view value,
+    std::vector<cloudshield::security::JwtVerificationKey>& keys
+) {
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find(',', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        const std::string_view entry = value.substr(position, end - position);
+        const std::size_t equals = entry.find('=');
+        if (equals == std::string_view::npos || equals == 0 ||
+            equals + 1 == entry.size()) {
+            return false;
+        }
+        keys.push_back({
+            std::string(entry.substr(0, equals)),
+            std::string(entry.substr(equals + 1))
+        });
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return !keys.empty();
+}
+
+bool parseRevokedJwtEntries(
+    std::string_view value,
+    std::vector<cloudshield::security::RevokedJwt>& entries
+) {
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find(',', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        const std::string_view entry = value.substr(position, end - position);
+        const std::size_t colon = entry.find(':');
+        if (colon == std::string_view::npos || colon == 0 ||
+            colon + 1 == entry.size() ||
+            entry.find(':', colon + 1) != std::string_view::npos) {
+            return false;
+        }
+
+        const std::string_view expiration_text = entry.substr(colon + 1);
+        const std::string expiration_value(expiration_text);
+        char* parsed_end = nullptr;
+        errno = 0;
+        const long double expiration =
+            std::strtold(expiration_value.c_str(), &parsed_end);
+        if (errno == ERANGE ||
+            parsed_end != expiration_value.c_str() + expiration_value.size() ||
+            !std::isfinite(expiration)) {
+            return false;
+        }
+        entries.push_back({
+            std::string(entry.substr(0, colon)),
+            expiration
+        });
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return !entries.empty();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -172,11 +296,15 @@ int main(int argc, char* argv[]) {
                    "[--auth-protected-routes /api/[,/path/]] "
                    "[--auth-public-routes /health[,/path]] "
                    "[--route-role /admin=admin,/dev=developer] "
+                   "[--route-method-role GET:/api/items=viewer|developer,"
+                   "DELETE:/api/items=admin] "
                    "[--jwt-issuer ISSUER] [--jwt-audience AUDIENCE] "
                    "[--jwt-clock-skew-seconds N] [--jwt-max-token-bytes N]\n"
+                   "[--jwt-revocation-capacity N]\n"
                    "Secrets are read from CLOUDSHIELD_API_KEY, "
                    "CLOUDSHIELD_{ADMIN,DEVELOPER,VIEWER}_API_KEY, and "
-                   "CLOUDSHIELD_JWT_SECRET (minimum 32 bytes).\n";
+                   "CLOUDSHIELD_JWT_SECRET or CLOUDSHIELD_JWT_KEYS "
+                   "(minimum 32 bytes per key).\n";
             return 0;
         }
 
@@ -302,6 +430,19 @@ int main(int argc, char* argv[]) {
                 roles.begin(),
                 roles.end()
             );
+        } else if (option == "--route-method-role") {
+            std::vector<
+                cloudshield::security::MethodRouteRoleRequirement
+            > roles;
+            if (!parseMethodRouteRoles(value, roles)) {
+                std::cerr << "Invalid method-specific route role mapping\n";
+                return 2;
+            }
+            config.authentication.method_route_roles.insert(
+                config.authentication.method_route_roles.end(),
+                roles.begin(),
+                roles.end()
+            );
         } else if (option == "--jwt-issuer") {
             config.authentication.jwt.issuer = value;
         } else if (option == "--jwt-audience") {
@@ -320,6 +461,14 @@ int main(int argc, char* argv[]) {
         } else if (option == "--jwt-max-token-bytes") {
             if (!parseSize(value, config.authentication.jwt.max_token_bytes)) {
                 std::cerr << "Invalid JWT token size limit\n";
+                return 2;
+            }
+        } else if (option == "--jwt-revocation-capacity") {
+            if (!parseSize(
+                    value,
+                    config.authentication.jwt.revocation_capacity
+                )) {
+                std::cerr << "Invalid JWT revocation capacity\n";
                 return 2;
             }
         } else {
@@ -353,9 +502,32 @@ int main(int argc, char* argv[]) {
     if (auth_mode == cloudshield::security::AuthenticationMode::Jwt ||
         auth_mode ==
             cloudshield::security::AuthenticationMode::ApiKeyOrJwt) {
-        if (const char* jwt_secret = std::getenv("CLOUDSHIELD_JWT_SECRET");
-            jwt_secret != nullptr && *jwt_secret != '\0') {
+        const char* jwt_secret = std::getenv("CLOUDSHIELD_JWT_SECRET");
+        const char* jwt_keys = std::getenv("CLOUDSHIELD_JWT_KEYS");
+        const bool has_secret = jwt_secret != nullptr && *jwt_secret != '\0';
+        const bool has_keys = jwt_keys != nullptr && *jwt_keys != '\0';
+        if (has_secret && has_keys) {
+            std::cerr << "Configure either CLOUDSHIELD_JWT_SECRET or "
+                         "CLOUDSHIELD_JWT_KEYS, not both\n";
+            return 2;
+        }
+        if (has_keys) {
+            if (!parseJwtKeys(jwt_keys, config.authentication.jwt.keys)) {
+                std::cerr << "Invalid CLOUDSHIELD_JWT_KEYS configuration\n";
+                return 2;
+            }
+        } else if (has_secret) {
             config.authentication.jwt.secret = jwt_secret;
+        }
+
+        if (const char* revoked = std::getenv("CLOUDSHIELD_JWT_REVOKED");
+            revoked != nullptr && *revoked != '\0' &&
+            !parseRevokedJwtEntries(
+                revoked,
+                config.authentication.jwt.revoked_tokens
+            )) {
+            std::cerr << "Invalid CLOUDSHIELD_JWT_REVOKED configuration\n";
+            return 2;
         }
     }
 

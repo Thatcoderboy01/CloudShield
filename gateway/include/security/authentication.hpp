@@ -27,6 +27,12 @@ struct RouteRoleRequirement {
     std::string role;
 };
 
+struct MethodRouteRoleRequirement {
+    std::string method;
+    std::string path_prefix;
+    std::vector<std::string> roles;
+};
+
 struct AuthenticationConfig {
     AuthenticationMode mode = AuthenticationMode::Disabled;
     std::vector<ApiKeyCredential> api_keys;
@@ -34,6 +40,7 @@ struct AuthenticationConfig {
     std::vector<std::string> protected_routes{"/api/"};
     std::vector<std::string> public_routes{"/health"};
     std::vector<RouteRoleRequirement> route_roles;
+    std::vector<MethodRouteRoleRequirement> method_route_roles;
 };
 
 enum class AccessStatus {
@@ -62,7 +69,8 @@ AuthenticationMode parseAuthenticationMode(std::string_view mode);
 bool isValidAuthenticationConfig(const AuthenticationConfig& config);
 AccessDecision authorizeRequest(
     const cloudshield::http::HttpRequest& request,
-    const AuthenticationConfig& config
+    const AuthenticationConfig& config,
+    JwtRevocationStore* revocations = nullptr
 );
 
 }  // namespace cloudshield::security

@@ -1,7 +1,9 @@
 #include "security/authentication.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -29,6 +31,13 @@ bool validRoutePrefix(std::string_view prefix) {
 
 bool validRole(std::string_view role) {
     return role == "admin" || role == "developer" || role == "viewer";
+}
+
+bool validMethod(std::string_view method) {
+    return !method.empty() && method.size() <= 16 &&
+        std::all_of(method.begin(), method.end(), [](unsigned char character) {
+            return character >= 'A' && character <= 'Z';
+        });
 }
 
 bool matchesRoute(std::string_view target, std::string_view prefix) {
@@ -132,30 +141,41 @@ bool isProtectedRoute(
     std::string_view target,
     const AuthenticationConfig& config
 ) {
-    if (matchesRoute(target, "/health")) {
-        return false;
-    }
-
-    for (const std::string& prefix : config.public_routes) {
-        if (matchesRoute(target, prefix)) {
-            return false;
-        }
-    }
-
-    for (const std::string& prefix : config.protected_routes) {
-        if (matchesRoute(target, prefix)) {
-            return true;
-        }
-    }
     for (const RouteRoleRequirement& requirement : config.route_roles) {
         if (matchesRoute(target, requirement.path_prefix)) {
             return true;
         }
     }
-    return false;
+    for (const MethodRouteRoleRequirement& requirement :
+         config.method_route_roles) {
+        if (matchesRoute(target, requirement.path_prefix)) {
+            return true;
+        }
+    }
+
+    bool matches_public_route = matchesRoute(target, "/health");
+    std::size_t public_prefix_length =
+        matches_public_route ? std::string_view("/health").size() : 0;
+    std::size_t protected_prefix_length = 0;
+    for (const std::string& prefix : config.protected_routes) {
+        if (matchesRoute(target, prefix) &&
+            prefix.size() > protected_prefix_length) {
+            protected_prefix_length = prefix.size();
+        }
+    }
+    for (const std::string& prefix : config.public_routes) {
+        if (matchesRoute(target, prefix) &&
+            prefix.size() > public_prefix_length) {
+            matches_public_route = true;
+            public_prefix_length = prefix.size();
+        }
+    }
+    return protected_prefix_length > 0 &&
+        (!matches_public_route ||
+         protected_prefix_length >= public_prefix_length);
 }
 
-const RouteRoleRequirement* requiredRole(
+const RouteRoleRequirement* requiredPathRole(
     std::string_view target,
     const AuthenticationConfig& config
 ) {
@@ -171,17 +191,64 @@ const RouteRoleRequirement* requiredRole(
     return selected;
 }
 
-AccessDecision checkRole(
+const MethodRouteRoleRequirement* requiredMethodPath(
     std::string_view target,
+    const AuthenticationConfig& config
+) {
+    const MethodRouteRoleRequirement* selected = nullptr;
+    for (const MethodRouteRoleRequirement& requirement :
+         config.method_route_roles) {
+        if (matchesRoute(target, requirement.path_prefix) &&
+            (selected == nullptr ||
+             requirement.path_prefix.size() >
+                 selected->path_prefix.size())) {
+            selected = &requirement;
+        }
+    }
+    return selected;
+}
+
+AccessDecision checkRole(
+    const cloudshield::http::HttpRequest& request,
     const AuthenticationConfig& config,
     std::vector<std::string> roles
 ) {
-    const RouteRoleRequirement* requirement = requiredRole(target, config);
-    if (requirement == nullptr) {
-        return {AccessStatus::Allowed, {}, std::move(roles)};
-    }
-    if (std::find(roles.begin(), roles.end(), requirement->role) ==
-        roles.end()) {
+    const RouteRoleRequirement* path_rule =
+        requiredPathRole(request.target, config);
+    const MethodRouteRoleRequirement* method_path =
+        requiredMethodPath(request.target, config);
+
+    if (method_path != nullptr &&
+        (path_rule == nullptr ||
+         method_path->path_prefix.size() >= path_rule->path_prefix.size())) {
+        const auto method_rule = std::find_if(
+            config.method_route_roles.begin(),
+            config.method_route_roles.end(),
+            [&request, method_path](const MethodRouteRoleRequirement& rule) {
+                return rule.path_prefix == method_path->path_prefix &&
+                    rule.method == request.method;
+            }
+        );
+        if (method_rule == config.method_route_roles.end()) {
+            return {AccessStatus::Forbidden, "method not authorized"};
+        }
+        const bool has_allowed_role = std::any_of(
+            roles.begin(),
+            roles.end(),
+            [&method_rule](const std::string& role) {
+                return std::find(
+                    method_rule->roles.begin(),
+                    method_rule->roles.end(),
+                    role
+                ) != method_rule->roles.end();
+            }
+        );
+        if (!has_allowed_role) {
+            return {AccessStatus::Forbidden, "required role missing"};
+        }
+    } else if (path_rule != nullptr &&
+               std::find(roles.begin(), roles.end(), path_rule->role) ==
+                   roles.end()) {
         return {AccessStatus::Forbidden, "required role missing"};
     }
     return {AccessStatus::Allowed, {}, std::move(roles)};
@@ -215,27 +282,21 @@ bool isValidAuthenticationConfig(const AuthenticationConfig& config) {
     if (requires_api_key && config.api_keys.empty()) {
         return false;
     }
-    if (requires_jwt && config.jwt.secret.size() < 32) {
-        return false;
-    }
     if (config.mode == AuthenticationMode::ApiKeyOrJwt &&
         config.api_keys.empty() &&
-        config.jwt.secret.size() < 32) {
+        !isValidJwtConfiguration(config.jwt, true)) {
         return false;
     }
     if (config.mode == AuthenticationMode::Disabled &&
-        !config.route_roles.empty()) {
+        (!config.route_roles.empty() ||
+         !config.method_route_roles.empty())) {
         return false;
     }
-    if (!config.jwt.secret.empty() &&
-        (config.jwt.secret.size() < 32 ||
-         config.jwt.secret.size() > 4096)) {
-        return false;
-    }
-    if (config.jwt.clock_skew.count() < 0 ||
-        config.jwt.clock_skew > std::chrono::hours(1) ||
-        config.jwt.max_token_bytes < 128 ||
-        config.jwt.max_token_bytes > 65'536) {
+    if (!isValidJwtConfiguration(
+            config.jwt,
+            requires_jwt ||
+                (config.mode == AuthenticationMode::ApiKeyOrJwt &&
+                 config.api_keys.empty()))) {
         return false;
     }
 
@@ -265,6 +326,16 @@ bool isValidAuthenticationConfig(const AuthenticationConfig& config) {
             return false;
         }
     }
+    for (const std::string& public_prefix : config.public_routes) {
+        if (public_prefix != "/health" &&
+            std::find(
+                config.protected_routes.begin(),
+                config.protected_routes.end(),
+                public_prefix
+            ) != config.protected_routes.end()) {
+            return false;
+        }
+    }
     std::unordered_set<std::string> role_paths;
     for (const RouteRoleRequirement& requirement : config.route_roles) {
         if (!validRoutePrefix(requirement.path_prefix) ||
@@ -273,12 +344,32 @@ bool isValidAuthenticationConfig(const AuthenticationConfig& config) {
             return false;
         }
     }
+
+    std::unordered_set<std::string> method_paths;
+    for (const MethodRouteRoleRequirement& requirement :
+         config.method_route_roles) {
+        const std::string identity =
+            requirement.method + '\n' + requirement.path_prefix;
+        if (!validMethod(requirement.method) ||
+            !validRoutePrefix(requirement.path_prefix) ||
+            requirement.roles.empty() ||
+            !method_paths.insert(identity).second) {
+            return false;
+        }
+        std::unordered_set<std::string> roles;
+        for (const std::string& role : requirement.roles) {
+            if (!validRole(role) || !roles.insert(role).second) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
 AccessDecision authorizeRequest(
     const cloudshield::http::HttpRequest& request,
-    const AuthenticationConfig& config
+    const AuthenticationConfig& config,
+    JwtRevocationStore* revocations
 ) {
     if (config.mode != AuthenticationMode::Disabled &&
         hasMalformedAuthenticationHeader(request)) {
@@ -342,7 +433,7 @@ AccessDecision authorizeRequest(
         if (!matched) {
             return {AccessStatus::Unauthorized, "invalid credentials"};
         }
-        return checkRole(request.target, config, std::move(roles));
+        return checkRole(request, config, std::move(roles));
     }
 
     const JwtVerification verified =
@@ -351,11 +442,20 @@ AccessDecision authorizeRequest(
         return {AccessStatus::Unauthorized, "invalid bearer token"};
     }
 
-    return checkRole(
-        request.target,
-        config,
-        verified.roles
-    );
+    if (config.jwt.revocation_capacity > 0) {
+        if (revocations == nullptr) {
+            return {AccessStatus::Unauthorized, "revocation unavailable"};
+        }
+        const long double now_seconds =
+            std::chrono::duration<long double>(
+                std::chrono::system_clock::now().time_since_epoch()
+            ).count();
+        if (revocations->isRevoked(verified.jti, now_seconds)) {
+            return {AccessStatus::Unauthorized, "revoked bearer token"};
+        }
+    }
+
+    return checkRole(request, config, verified.roles);
 }
 
 }  // namespace cloudshield::security
