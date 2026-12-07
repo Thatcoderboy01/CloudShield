@@ -11,9 +11,6 @@
 namespace cloudshield::http {
 namespace {
 
-constexpr std::size_t MAX_REQUEST_BYTES = 4096;
-constexpr std::size_t MAX_HEADER_BYTES = 2048;
-
 ParseResult badRequest(std::string message) {
     return {
         ParseStatus::BadRequest,
@@ -87,15 +84,29 @@ bool containsInvalidHeaderValueChar(std::string_view value) {
 
 }  // namespace
 
-ParseResult parseHttpRequest(std::string_view raw) {
-    if (raw.size() > MAX_REQUEST_BYTES) {
-        return badRequest("Request exceeds size limit");
-    }
-
+ParseResult parseHttpRequest(
+    std::string_view raw,
+    const RequestLimits& limits
+) {
     // Find the end of the HTTP headers.
     const std::size_t header_end = raw.find("\r\n\r\n");
 
     if (header_end == std::string_view::npos) {
+        if (raw.size() > limits.max_header_bytes) {
+            return {
+                ParseStatus::HeaderTooLarge,
+                {},
+                "HTTP headers exceed size limit"
+            };
+        }
+        if (raw.size() > limits.max_request_bytes) {
+            return {
+                ParseStatus::RequestTooLarge,
+                {},
+                "Request exceeds size limit"
+            };
+        }
+
         // This may be a partial request. The caller must continue
         // buffering until more data arrives or a limit is reached.
         return {
@@ -105,8 +116,28 @@ ParseResult parseHttpRequest(std::string_view raw) {
         };
     }
 
-    if (header_end + 4 > MAX_HEADER_BYTES) {
-        return badRequest("HTTP headers exceed size limit");
+    const std::size_t body_start = header_end + 4;
+    if (body_start > limits.max_header_bytes) {
+        return {
+            ParseStatus::HeaderTooLarge,
+            {},
+            "HTTP headers exceed size limit"
+        };
+    }
+
+    if (body_start > limits.max_request_bytes) {
+        return {
+            ParseStatus::RequestTooLarge,
+            {},
+            "Request exceeds size limit"
+        };
+    }
+    if (raw.size() > limits.max_request_bytes) {
+        return {
+            ParseStatus::RequestTooLarge,
+            {},
+            "Request exceeds size limit"
+        };
     }
 
     const std::size_t request_line_end = raw.find("\r\n");
@@ -293,11 +324,13 @@ ParseResult parseHttpRequest(std::string_view raw) {
         return badRequest("HTTP/1.1 requires a Host header");
     }
 
-    const std::size_t body_start = header_end + 4;
-
     // Avoid overflow and reject requests that exceed our limit.
-    if (content_length > MAX_REQUEST_BYTES - body_start) {
-        return badRequest("Request body exceeds size limit");
+    if (content_length > limits.max_request_bytes - body_start) {
+        return {
+            ParseStatus::RequestTooLarge,
+            {},
+            "Request body exceeds size limit"
+        };
     }
 
     const std::size_t expected_size =

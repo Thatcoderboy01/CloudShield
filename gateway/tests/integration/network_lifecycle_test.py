@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+
+REQUEST = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+
+def read_request(connection):
+    data = bytearray()
+    while b"\r\n\r\n" not in data:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+class FakeBackend:
+    def __init__(self, handler, expected_connections=1):
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(expected_connections)
+        self.listener.settimeout(0.1)
+        self.port = self.listener.getsockname()[1]
+        self.handler = handler
+        self.expected_connections = expected_connections
+        self.stop_event = threading.Event()
+        self.condition = threading.Condition()
+        self.accepted = 0
+        self.closed = 0
+        self.errors = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stop_event.is_set():
+            with self.condition:
+                if self.accepted >= self.expected_connections:
+                    return
+
+            try:
+                connection, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+
+            with connection:
+                connection.settimeout(5)
+                try:
+                    request = read_request(connection)
+                    if not request:
+                        raise AssertionError("gateway sent no backend request")
+                    with self.condition:
+                        self.accepted += 1
+                        self.condition.notify_all()
+                    self.handler(connection)
+                except Exception as error:
+                    self.errors.append(error)
+                finally:
+                    with self.condition:
+                        self.closed += 1
+                        self.condition.notify_all()
+
+    def wait_for(self, field, target, timeout=5):
+        with self.condition:
+            return self.condition.wait_for(
+                lambda: getattr(self, field) >= target,
+                timeout=timeout,
+            )
+
+    def stop(self):
+        self.stop_event.set()
+        self.listener.close()
+        self.thread.join(timeout=2)
+        if self.thread.is_alive():
+            raise AssertionError("fake backend thread did not stop")
+        if self.errors:
+            raise AssertionError(f"fake backend failed: {self.errors[0]}")
+
+
+class ConnectBacklogBlocker:
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(0)
+        self.port = self.listener.getsockname()[1]
+        self.blocker = socket.create_connection(
+            ("127.0.0.1", self.port),
+            timeout=3,
+        )
+
+    def stop(self):
+        self.blocker.close()
+        self.listener.close()
+
+
+class Gateway:
+    def __init__(self, executable, backend_port, options=None):
+        options = options or {}
+        self.process = subprocess.Popen(
+            [
+                executable,
+                "--listen-address",
+                "127.0.0.1",
+                "--listen-port",
+                "0",
+                "--backend-address",
+                "127.0.0.1",
+                "--backend-port",
+                str(backend_port),
+                "--client-send-buffer-bytes",
+                "4096",
+                *[
+                    argument
+                    for option, value in options.items()
+                    for argument in (option, str(value))
+                ],
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+        self.output = ""
+        self.return_code = None
+        ready, _, _ = select.select([self.process.stdout], [], [], 5)
+        if not ready:
+            self.stop()
+            raise AssertionError("gateway did not report its bound port")
+
+        line = self.process.stdout.readline().strip()
+        if not line.startswith("LISTENING_PORT="):
+            self.stop()
+            raise AssertionError(f"gateway failed to start: {line}\n{self.output}")
+
+        self.output = line + "\n"
+        self.port = int(line.partition("=")[2])
+        self.baseline_fd_count = self.fd_count()
+        self.baseline_epoll_count = self.epoll_registration_count()
+
+    def fd_count(self):
+        return len(os.listdir(f"/proc/{self.process.pid}/fd"))
+
+    def epoll_registration_count(self):
+        fd_dir = f"/proc/{self.process.pid}/fd"
+        for descriptor in os.listdir(fd_dir):
+            path = os.path.join(fd_dir, descriptor)
+            try:
+                if os.readlink(path) != "anon_inode:[eventpoll]":
+                    continue
+                with open(
+                    f"/proc/{self.process.pid}/fdinfo/{descriptor}",
+                    encoding="ascii",
+                ) as info:
+                    return sum(line.startswith("tfd:") for line in info)
+            except FileNotFoundError:
+                continue
+        raise AssertionError("gateway epoll descriptor was not found")
+
+    def wait_for_state(self, registrations, descriptors, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise AssertionError("gateway exited unexpectedly")
+            try:
+                if (
+                    self.epoll_registration_count() == registrations
+                    and self.fd_count() == descriptors
+                ):
+                    return
+            except FileNotFoundError:
+                pass
+            time.sleep(0.01)
+        raise AssertionError(
+            "gateway resources did not settle: "
+            f"epoll={self.epoll_registration_count()}, "
+            f"fds={self.fd_count()}"
+        )
+
+    def stop(self):
+        if self.return_code is not None:
+            return self.return_code
+
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)
+        try:
+            self.return_code = self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            self.return_code = -1
+        if self.process.stdout and not self.process.stdout.closed:
+            self.output += self.process.stdout.read()
+            self.process.stdout.close()
+        return self.return_code
+
+
+class NetworkLifecycleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.executable = os.path.abspath(sys.argv[1])
+
+    def launch(self, backend, **options):
+        self.addCleanup(backend.stop)
+        gateway = Gateway(self.executable, backend.port, options)
+        self.addCleanup(gateway.stop)
+        self.assertEqual(gateway.baseline_epoll_count, 2)
+        return gateway
+
+    def connect_and_send(self, gateway):
+        client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        client.sendall(REQUEST)
+        return client
+
+    def connect_from(self, gateway, source_ip):
+        client = socket.socket()
+        client.settimeout(3)
+        client.bind((source_ip, 0))
+        client.connect(("127.0.0.1", gateway.port))
+        return client
+
+    def wait_for_backend_resources(self, gateway):
+        gateway.wait_for_state(
+            gateway.baseline_epoll_count + 2,
+            gateway.baseline_fd_count + 2,
+        )
+
+    def wait_for_released_resources(self, gateway):
+        gateway.wait_for_state(
+            gateway.baseline_epoll_count,
+            gateway.baseline_fd_count,
+        )
+
+    @staticmethod
+    def read_response(client):
+        response = bytearray()
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                return bytes(response)
+            response.extend(chunk)
+
+    def test_maximum_concurrent_clients_rejects_and_recovers(self):
+        backend = FakeBackend(lambda connection: None)
+        gateway = self.launch(backend, **{"--max-clients": 1})
+        first = socket.create_connection(("127.0.0.1", gateway.port), timeout=3)
+        gateway.wait_for_state(
+            gateway.baseline_epoll_count + 1,
+            gateway.baseline_fd_count + 1,
+        )
+
+        rejected = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        response = self.read_response(rejected)
+        rejected.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 503 Service Unavailable\r\n"))
+        gateway.wait_for_state(
+            gateway.baseline_epoll_count + 1,
+            gateway.baseline_fd_count + 1,
+        )
+
+        first.close()
+        self.wait_for_released_resources(gateway)
+        recovered = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        recovered.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        response = self.read_response(recovered)
+        recovered.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn('"event":"client-connection-limit"', gateway.output)
+
+    def test_maximum_backend_connections_rejects_and_recovers(self):
+        backend_eof = threading.Event()
+
+        def wait_for_gateway_close(connection):
+            while connection.recv(4096):
+                pass
+            backend_eof.set()
+
+        backend = FakeBackend(wait_for_gateway_close, expected_connections=1)
+        gateway = self.launch(backend, **{"--max-backends": 1})
+        first = self.connect_and_send(gateway)
+        self.assertTrue(backend.wait_for("accepted", 1))
+        self.wait_for_backend_resources(gateway)
+
+        second = self.connect_and_send(gateway)
+        response = self.read_response(second)
+        second.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 503 Service Unavailable\r\n"))
+        gateway.wait_for_state(
+            gateway.baseline_epoll_count + 2,
+            gateway.baseline_fd_count + 2,
+        )
+
+        first.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_LINGER,
+            struct.pack("ii", 1, 0),
+        )
+        first.close()
+        self.assertTrue(backend_eof.wait(3))
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn('"event":"backend-connection-limit"', gateway.output)
+
+    def test_oversized_request_and_headers_return_distinct_statuses(self):
+        backend = FakeBackend(lambda connection: None)
+        gateway = self.launch(
+            backend,
+            **{"--max-request-bytes": 256, "--max-header-bytes": 128},
+        )
+
+        body_client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        body_client.sendall(
+            b"POST /api/data HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 300\r\n\r\n"
+        )
+        response = self.read_response(body_client)
+        body_client.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 413 Content Too Large\r\n"))
+
+        header_client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        header_client.sendall(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n"
+            b"X-Large: " + b"a" * 150
+        )
+        response = self.read_response(header_client)
+        header_client.close()
+        self.assertTrue(
+            response.startswith(
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\n"
+            )
+        )
+        self.wait_for_released_resources(gateway)
+
+    def test_backend_connection_timeout_returns_504(self):
+        backend = ConnectBacklogBlocker()
+        gateway = self.launch(
+            backend,
+            **{
+                "--backend-connect-ms": 150,
+                "--backend-response-ms": 1500,
+                "--request-timeout-ms": 1500,
+                "--client-idle-ms": 3000,
+            },
+        )
+        client = self.connect_and_send(gateway)
+        response = self.read_response(client)
+        client.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 504 Gateway Timeout\r\n"))
+        self.wait_for_released_resources(gateway)
+
+    def test_backend_response_timeout_returns_504_and_recovers(self):
+        requests_seen = 0
+
+        def delayed_then_successful(connection):
+            nonlocal requests_seen
+            requests_seen += 1
+            if requests_seen == 1:
+                while connection.recv(4096):
+                    pass
+                return
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(
+            delayed_then_successful,
+            expected_connections=2,
+        )
+        gateway = self.launch(
+            backend,
+            **{
+                "--backend-response-ms": 150,
+                "--request-timeout-ms": 2000,
+            },
+        )
+        first = self.connect_and_send(gateway)
+        first_response = self.read_response(first)
+        first.close()
+        self.assertTrue(
+            first_response.startswith(b"HTTP/1.1 504 Gateway Timeout\r\n")
+        )
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn('"event":"backend-timeout"', gateway.output)
+
+        second_gateway = Gateway(
+            self.executable,
+            backend.port,
+            {"--backend-response-ms": 150, "--request-timeout-ms": 2000},
+        )
+        self.addCleanup(second_gateway.stop)
+        second = self.connect_and_send(second_gateway)
+        second_response = self.read_response(second)
+        second.close()
+        self.assertTrue(second_response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.wait_for_released_resources(second_gateway)
+
+    def test_client_idle_and_overall_request_timeouts(self):
+        backend = FakeBackend(lambda connection: None)
+        idle_gateway = self.launch(
+            backend,
+            **{"--client-idle-ms": 150, "--request-timeout-ms": 1000},
+        )
+
+        idle = socket.create_connection(
+            ("127.0.0.1", idle_gateway.port),
+            timeout=3,
+        )
+        self.assertEqual(self.read_response(idle), b"")
+        idle.close()
+        self.wait_for_released_resources(idle_gateway)
+        self.assertEqual(idle_gateway.stop(), 0)
+
+        request_backend = FakeBackend(lambda connection: None)
+        request_gateway = self.launch(
+            request_backend,
+            **{
+                "--client-idle-ms": 2000,
+                "--request-timeout-ms": 150,
+            },
+        )
+        partial = socket.create_connection(
+            ("127.0.0.1", request_gateway.port),
+            timeout=3,
+        )
+        partial.sendall(b"GET /health HTTP/1.1\r\nHost:")
+        response = self.read_response(partial)
+        partial.close()
+        self.assertTrue(
+            response.startswith(b"HTTP/1.1 408 Request Timeout\r\n")
+        )
+        self.wait_for_released_resources(request_gateway)
+
+    def test_backend_output_buffer_limit_returns_502(self):
+        def oversized_response(connection):
+            body = b"x" * 512
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+
+        backend = FakeBackend(oversized_response)
+        gateway = self.launch(
+            backend,
+            **{"--max-output-bytes": 256},
+        )
+        client = self.connect_and_send(gateway)
+        response = self.read_response(client)
+        client.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"))
+        self.wait_for_released_resources(gateway)
+
+    def test_rate_limit_returns_429_and_retry_after(self):
+        backend = FakeBackend(lambda connection: None)
+        gateway = self.launch(
+            backend,
+            **{"--rate-per-second": 1, "--rate-burst": 1},
+        )
+
+        first = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        first.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertTrue(self.read_response(first).startswith(b"HTTP/1.1 200 OK\r\n"))
+        first.close()
+
+        second = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        second.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        response = self.read_response(second)
+        second.close()
+        self.assertTrue(response.startswith(b"HTTP/1.1 429 Too Many Requests\r\n"))
+        self.assertIn(b"Retry-After: 1\r\n", response)
+
+        time.sleep(1.05)
+        recovered = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        recovered.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertTrue(
+            self.read_response(recovered).startswith(b"HTTP/1.1 200 OK\r\n")
+        )
+        recovered.close()
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn('"event":"rate-limit-violation"', gateway.output)
+
+    def test_ipv4_allowlist_and_blocklist_filter_actual_peer(self):
+        backend = FakeBackend(lambda connection: None)
+        allowlisted = self.launch(
+            backend,
+            **{
+                "--ip-filter-mode": "allow",
+                "--ip-filter-addresses": "127.0.0.1",
+            },
+        )
+        allowed_client = self.connect_from(allowlisted, "127.0.0.1")
+        allowed_client.sendall(
+            b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        self.assertTrue(
+            self.read_response(allowed_client).startswith(b"HTTP/1.1 200 OK\r\n")
+        )
+        allowed_client.close()
+
+        denied_client = self.connect_from(allowlisted, "127.0.0.2")
+        denied_response = self.read_response(denied_client)
+        denied_client.close()
+        self.assertTrue(denied_response.startswith(b"HTTP/1.1 403 Forbidden\r\n"))
+        self.wait_for_released_resources(allowlisted)
+        self.assertEqual(allowlisted.stop(), 0)
+        self.assertIn('"event":"blocked-ip"', allowlisted.output)
+
+        blocked = Gateway(
+            self.executable,
+            backend.port,
+            {
+                "--ip-filter-mode": "block",
+                "--ip-filter-addresses": "127.0.0.1",
+            },
+        )
+        self.addCleanup(blocked.stop)
+        self.assertEqual(blocked.baseline_epoll_count, 2)
+        blocked_client = self.connect_from(blocked, "127.0.0.1")
+        blocked_response = self.read_response(blocked_client)
+        blocked_client.close()
+        self.assertTrue(
+            blocked_response.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+        )
+        self.assertEqual(blocked.stop(), 0)
+
+    def test_invalid_ip_configuration_fails_before_listening(self):
+        result = subprocess.run(
+            [
+                self.executable,
+                "--listen-address",
+                "127.0.0.1",
+                "--listen-port",
+                "0",
+                "--ip-filter-mode",
+                "allow",
+                "--ip-filter-addresses",
+                "127.0.0.1/8",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Invalid gateway configuration", result.stderr)
+
+    def test_client_resets_release_pending_backend_repeatedly(self):
+        def wait_for_eof(connection):
+            while connection.recv(4096):
+                pass
+
+        backend = FakeBackend(wait_for_eof, expected_connections=8)
+        gateway = self.launch(backend)
+
+        for index in range(1, 9):
+            client = self.connect_and_send(gateway)
+            self.assertTrue(backend.wait_for("accepted", index))
+            self.wait_for_backend_resources(gateway)
+
+            client.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_LINGER,
+                struct.pack("ii", 1, 0),
+            )
+            client.close()
+
+            self.assertTrue(backend.wait_for("closed", index))
+            self.wait_for_released_resources(gateway)
+
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
+        self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
+
+    def test_backend_disconnect_returns_502_and_releases_descriptors(self):
+        def disconnect(connection):
+            connection.shutdown(socket.SHUT_RDWR)
+
+        backend = FakeBackend(disconnect)
+        gateway = self.launch(backend)
+        client = self.connect_and_send(gateway)
+        self.assertTrue(backend.wait_for("accepted", 1))
+
+        response = bytearray()
+        while True:
+            chunk = client.recv(4096)
+            if not chunk:
+                break
+            response.extend(chunk)
+        client.close()
+
+        self.assertTrue(response.startswith(b"HTTP/1.1 502 Bad Gateway\r\n"))
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
+        self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
+
+    def test_partial_io_and_backpressure_deliver_complete_response(self):
+        body = b"z" * 800_000
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+        )
+        response_sent = threading.Event()
+
+        def fragmented_response(connection):
+            connection.sendall(response)
+            for offset in range(0, len(body), 32768):
+                connection.sendall(body[offset : offset + 32768])
+                time.sleep(0.002)
+            response_sent.set()
+
+        backend = FakeBackend(fragmented_response)
+        gateway = self.launch(backend)
+        client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        client.sendall(b"GET /api/health HTTP/1.1\r\n")
+        time.sleep(0.02)
+        client.sendall(b"Host: localhost\r\n")
+        time.sleep(0.02)
+        client.sendall(b"\r\n")
+
+        self.assertTrue(response_sent.wait(5))
+        time.sleep(0.1)
+
+        received = bytearray()
+        client.settimeout(8)
+        while True:
+            chunk = client.recv(16384)
+            if not chunk:
+                break
+            received.extend(chunk)
+        client.close()
+
+        header, actual_body = bytes(received).split(b"\r\n\r\n", 1)
+        self.assertTrue(header.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(actual_body, body)
+        self.wait_for_released_resources(gateway)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
+        self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
+
+    def test_shutdown_closes_active_client_backend_and_epoll_registrations(self):
+        backend_eof = threading.Event()
+
+        def hold_until_gateway_closes(connection):
+            while connection.recv(4096):
+                pass
+            backend_eof.set()
+
+        backend = FakeBackend(hold_until_gateway_closes)
+        gateway = self.launch(backend)
+        client = self.connect_and_send(gateway)
+        self.assertTrue(backend.wait_for("accepted", 1))
+        self.wait_for_backend_resources(gateway)
+
+        self.assertEqual(gateway.stop(), 0)
+        self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
+        self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
+        client.settimeout(3)
+        self.assertEqual(client.recv(1), b"")
+        client.close()
+        self.assertTrue(backend_eof.wait(3))
+        self.assertFalse(os.path.exists(f"/proc/{gateway.process.pid}"))
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[sys.argv[0]], verbosity=2)

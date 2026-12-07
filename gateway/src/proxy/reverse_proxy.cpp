@@ -25,11 +25,14 @@ ConnectResult startBackendConnection(
         return {ConnectStatus::Failed, -1, EINVAL};
     }
 
-    const int fd = socket(
-        AF_INET,
-        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
-        0
-    );
+    int fd;
+    do {
+        fd = socket(
+            AF_INET,
+            SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0
+        );
+    } while (fd == -1 && errno == EINTR);
 
     if (fd == -1) {
         return {ConnectStatus::Failed, -1, errno};
@@ -39,12 +42,14 @@ ConnectResult startBackendConnection(
     backend_addr.sin_family = AF_INET;
     backend_addr.sin_port = htons(port);
 
-    if (inet_pton(
-            AF_INET,
-            address,
-            &backend_addr.sin_addr
-        ) != 1) {
-        const int error = errno == 0 ? EINVAL : errno;
+    const int address_result = inet_pton(
+        AF_INET,
+        address,
+        &backend_addr.sin_addr
+    );
+
+    if (address_result != 1) {
+        const int error = address_result == 0 ? EINVAL : errno;
         close(fd);
         return {ConnectStatus::Failed, -1, error};
     }
@@ -57,7 +62,7 @@ ConnectResult startBackendConnection(
         return {ConnectStatus::Connected, fd, 0};
     }
 
-    if (errno == EINPROGRESS) {
+    if (errno == EINPROGRESS || errno == EINTR) {
         return {ConnectStatus::InProgress, fd, 0};
     }
 

@@ -69,14 +69,33 @@ int main() {
 
     // Test 6: Oversized request
     {
-        std::string raw(5000, 'x');
+        auto result = parseHttpRequest(
+            "POST / HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Length: 5000\r\n\r\n"
+        );
 
-        auto result = parseHttpRequest(raw);
-
-        assert(result.status == ParseStatus::BadRequest);
+        assert(result.status == ParseStatus::RequestTooLarge);
     }
 
-    // Test 7: Unsupported Transfer-Encoding
+    // Test 7: Configured header limit is distinguished from request size.
+    {
+        const cloudshield::http::RequestLimits limits{
+            .max_request_bytes = 1024,
+            .max_header_bytes = 64
+        };
+        auto result = parseHttpRequest(
+            "GET / HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-Long: 1234567890123456789012345678901234567890\r\n"
+            "\r\n",
+            limits
+        );
+
+        assert(result.status == ParseStatus::HeaderTooLarge);
+    }
+
+    // Test 8: Unsupported Transfer-Encoding
     {
         auto result = parseHttpRequest(
             "POST / HTTP/1.1\r\n"
@@ -88,6 +107,6 @@ int main() {
         assert(result.status == ParseStatus::BadRequest);
     }
 
-    std::cout << "All 7 HTTP parser tests passed!\n";
+    std::cout << "All 8 HTTP parser tests passed!\n";
     return 0;
 }

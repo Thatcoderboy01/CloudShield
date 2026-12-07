@@ -1,5 +1,248 @@
 #include "network/tcp_server.hpp"
 
-int main() {
-    return runTcpServer();
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+bool parsePort(std::string_view value, std::uint16_t& port) {
+    unsigned int parsed = 0;
+    const auto result = std::from_chars(
+        value.data(),
+        value.data() + value.size(),
+        parsed
+    );
+
+    if (result.ec != std::errc{} ||
+        result.ptr != value.data() + value.size() ||
+        parsed > 65535) {
+        return false;
+    }
+
+    port = static_cast<std::uint16_t>(parsed);
+    return true;
+}
+
+bool parseBufferSize(std::string_view value, int& size) {
+    unsigned int parsed = 0;
+    const auto result = std::from_chars(
+        value.data(),
+        value.data() + value.size(),
+        parsed
+    );
+
+    if (result.ec != std::errc{} ||
+        result.ptr != value.data() + value.size() ||
+        parsed > static_cast<unsigned int>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+
+    size = static_cast<int>(parsed);
+    return true;
+}
+
+bool parseSize(std::string_view value, std::size_t& size) {
+    unsigned long long parsed = 0;
+    const auto result = std::from_chars(
+        value.data(),
+        value.data() + value.size(),
+        parsed
+    );
+
+    if (result.ec != std::errc{} ||
+        result.ptr != value.data() + value.size() ||
+        parsed > std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+
+    size = static_cast<std::size_t>(parsed);
+    return true;
+}
+
+bool parseMilliseconds(
+    std::string_view value,
+    std::chrono::milliseconds& duration
+) {
+    std::size_t parsed = 0;
+    if (!parseSize(value, parsed) ||
+        parsed > static_cast<std::size_t>(
+                     std::numeric_limits<std::chrono::milliseconds::rep>::max()
+                 )) {
+        return false;
+    }
+
+    duration = std::chrono::milliseconds(parsed);
+    return true;
+}
+
+bool parseRate(std::string_view value, double& rate) {
+    std::string owned(value);
+    char* end = nullptr;
+    const double parsed = std::strtod(owned.c_str(), &end);
+    if (end != owned.c_str() + owned.size() ||
+        !std::isfinite(parsed) || parsed < 0.0) {
+        return false;
+    }
+    rate = parsed;
+    return true;
+}
+
+std::vector<std::string> parseAddressList(std::string_view value) {
+    std::vector<std::string> addresses;
+    std::size_t position = 0;
+    while (position <= value.size()) {
+        const std::size_t separator = value.find(',', position);
+        const std::size_t end =
+            separator == std::string_view::npos ? value.size() : separator;
+        if (end == position) {
+            addresses.emplace_back();
+        } else {
+            addresses.emplace_back(value.substr(position, end - position));
+        }
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        position = separator + 1;
+    }
+    return addresses;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    TcpServerConfig config;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+
+        if (option == "--help") {
+            std::cout
+                << "Usage: cloudshield [--listen-address IPv4] "
+                   "[--listen-port 0-65535] "
+                   "[--backend-address IPv4] "
+                   "[--backend-port 1-65535] "
+                   "[--client-send-buffer-bytes N] "
+                   "[--max-clients N] [--max-backends N] "
+                   "[--max-request-bytes N] [--max-header-bytes N] "
+                   "[--max-output-bytes N] "
+                   "[--client-idle-ms N] [--backend-connect-ms N] "
+                   "[--backend-response-ms N] [--request-timeout-ms N] "
+                   "[--rate-per-second N] [--rate-burst N] "
+                   "[--rate-max-entries N] [--rate-entry-ttl-ms N] "
+                   "[--ip-filter-mode off|allow|block] "
+                   "[--ip-filter-addresses IPv4[,IPv4...]]\n";
+            return 0;
+        }
+
+        if (i + 1 >= argc) {
+            std::cerr << "Missing value for " << option << '\n';
+            return 2;
+        }
+
+        const std::string_view value(argv[++i]);
+
+        if (option == "--listen-address") {
+            config.listen_address = value;
+        } else if (option == "--listen-port") {
+            if (!parsePort(value, config.listen_port)) {
+                std::cerr << "Invalid listen port: " << value << '\n';
+                return 2;
+            }
+        } else if (option == "--backend-address") {
+            config.backend_address = value;
+        } else if (option == "--backend-port") {
+            if (!parsePort(value, config.backend_port) ||
+                config.backend_port == 0) {
+                std::cerr << "Invalid backend port: " << value << '\n';
+                return 2;
+            }
+        } else if (option == "--client-send-buffer-bytes") {
+            if (!parseBufferSize(value, config.client_send_buffer_bytes)) {
+                std::cerr << "Invalid client send buffer size: "
+                          << value << '\n';
+                return 2;
+            }
+        } else if (option == "--max-clients") {
+            if (!parseSize(value, config.max_clients)) {
+                std::cerr << "Invalid maximum client count\n";
+                return 2;
+            }
+        } else if (option == "--max-backends") {
+            if (!parseSize(value, config.max_backend_connections)) {
+                std::cerr << "Invalid maximum backend count\n";
+                return 2;
+            }
+        } else if (option == "--max-request-bytes") {
+            if (!parseSize(value, config.max_request_bytes)) {
+                std::cerr << "Invalid maximum request size\n";
+                return 2;
+            }
+        } else if (option == "--max-header-bytes") {
+            if (!parseSize(value, config.max_header_bytes)) {
+                std::cerr << "Invalid maximum header size\n";
+                return 2;
+            }
+        } else if (option == "--max-output-bytes") {
+            if (!parseSize(value, config.max_output_bytes)) {
+                std::cerr << "Invalid maximum output size\n";
+                return 2;
+            }
+        } else if (option == "--client-idle-ms") {
+            if (!parseMilliseconds(value, config.client_idle_timeout)) {
+                std::cerr << "Invalid client idle timeout\n";
+                return 2;
+            }
+        } else if (option == "--backend-connect-ms") {
+            if (!parseMilliseconds(value, config.backend_connect_timeout)) {
+                std::cerr << "Invalid backend connect timeout\n";
+                return 2;
+            }
+        } else if (option == "--backend-response-ms") {
+            if (!parseMilliseconds(value, config.backend_response_timeout)) {
+                std::cerr << "Invalid backend response timeout\n";
+                return 2;
+            }
+        } else if (option == "--request-timeout-ms") {
+            if (!parseMilliseconds(value, config.request_timeout)) {
+                std::cerr << "Invalid request timeout\n";
+                return 2;
+            }
+        } else if (option == "--rate-per-second") {
+            if (!parseRate(value, config.rate_limit_per_second)) {
+                std::cerr << "Invalid rate limit\n";
+                return 2;
+            }
+        } else if (option == "--rate-burst") {
+            if (!parseSize(value, config.rate_limit_burst)) {
+                std::cerr << "Invalid rate burst\n";
+                return 2;
+            }
+        } else if (option == "--rate-max-entries") {
+            if (!parseSize(value, config.rate_limit_max_entries)) {
+                std::cerr << "Invalid rate entry limit\n";
+                return 2;
+            }
+        } else if (option == "--rate-entry-ttl-ms") {
+            if (!parseMilliseconds(value, config.rate_limit_entry_ttl)) {
+                std::cerr << "Invalid rate entry expiration\n";
+                return 2;
+            }
+        } else if (option == "--ip-filter-mode") {
+            config.ip_filter_mode = value;
+        } else if (option == "--ip-filter-addresses") {
+            config.ip_filter_addresses = parseAddressList(value);
+        } else {
+            std::cerr << "Unknown option: " << option << '\n';
+            return 2;
+        }
+    }
+
+    return runTcpServer(config);
 }

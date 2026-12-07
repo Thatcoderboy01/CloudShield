@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -10,7 +11,14 @@ namespace cloudshield::http {
 enum class ParseStatus {
     Complete,
     Incomplete,
-    BadRequest
+    BadRequest,
+    HeaderTooLarge,
+    RequestTooLarge
+};
+
+struct RequestLimits {
+    std::size_t max_request_bytes = 4096;
+    std::size_t max_header_bytes = 2048;
 };
 
 struct HttpRequest {
@@ -27,6 +35,9 @@ struct ParseResult {
     std::string error;
 };
 
-ParseResult parseHttpRequest(std::string_view raw);
+ParseResult parseHttpRequest(
+    std::string_view raw,
+    const RequestLimits& limits = {}
+);
 
 }  // namespace cloudshield::http
