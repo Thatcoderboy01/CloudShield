@@ -369,14 +369,20 @@ bool isValidAuthenticationConfig(const AuthenticationConfig& config) {
 AccessDecision authorizeRequest(
     const cloudshield::http::HttpRequest& request,
     const AuthenticationConfig& config,
-    JwtRevocationStore* revocations
+    JwtRevocationStore* revocations,
+    bool force_protected
 ) {
     if (config.mode != AuthenticationMode::Disabled &&
         hasMalformedAuthenticationHeader(request)) {
         return {AccessStatus::Unauthorized, "invalid authentication header"};
     }
     if (config.mode == AuthenticationMode::Disabled) {
-        return {};
+        return force_protected
+            ? AccessDecision{
+                  AccessStatus::Unauthorized,
+                  "credentials required"
+              }
+            : AccessDecision{};
     }
 
     const auto api_key = request.headers.find("x-api-key");
@@ -410,7 +416,7 @@ AccessDecision authorizeRequest(
         }
     }
 
-    if (!isProtectedRoute(request.target, config)) {
+    if (!force_protected && !isProtectedRoute(request.target, config)) {
         return {};
     }
 

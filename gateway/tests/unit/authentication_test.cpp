@@ -331,6 +331,24 @@ int main() {
                AccessStatus::Forbidden);
     }
 
+    {
+        auto metrics_request = requestFor("/metrics");
+        assert(authorizeRequest(metrics_request, config, nullptr, true).status ==
+               AccessStatus::Unauthorized);
+        metrics_request.headers["x-api-key"] =
+            "0123456789abcdef0123456789abcdef";
+        assert(authorizeRequest(metrics_request, config, nullptr, true).status ==
+               AccessStatus::Allowed);
+
+        AuthenticationConfig disabled;
+        assert(authorizeRequest(
+                   requestFor("/metrics"),
+                   disabled,
+                   nullptr,
+                   true
+               ).status == AccessStatus::Unauthorized);
+    }
+
     std::cout << "API key authentication tests passed.\n";
     return 0;
 }

@@ -1,6 +1,8 @@
 #include "http/http_response.hpp"
 #include "http/http_request.hpp"
 #include "network/tcp_server.hpp"
+#include "observability/metrics.hpp"
+#include "observability/request_id.hpp"
 #include "proxy/backend_response.hpp"
 #include "proxy/reverse_proxy.hpp"
 #include "router/http_router.hpp"
@@ -13,7 +15,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -22,9 +23,9 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <cctype>
 #include <signal.h>
 #include <netinet/in.h>
-#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -36,50 +37,30 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using TimePoint = Clock::time_point;
+using cloudshield::observability::LogLevel;
+using cloudshield::observability::Metrics;
+using cloudshield::observability::StructuredLogger;
 
 void logSecurityEvent(
+    const StructuredLogger& logger,
     std::string_view event,
     std::string_view client_ip,
-    std::string_view reason
+    std::string_view reason,
+    std::string_view request_id = {},
+    std::string_view method = {},
+    std::uint64_t connection_id = 0
 ) {
-    const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count();
-    char line[512];
-    const int length = std::snprintf(
-        line,
-        sizeof(line),
-        "{\"timestamp_ms\":%lld,\"level\":\"WARN\","
-        "\"event\":\"%.*s\",\"client_ip\":\"%.*s\","
-        "\"reason\":\"%.*s\"}\n",
-        static_cast<long long>(timestamp),
-        static_cast<int>(event.size()),
-        event.data(),
-        static_cast<int>(client_ip.size()),
-        client_ip.data(),
-        static_cast<int>(reason.size()),
-        reason.data()
-    );
-    if (length <= 0 ||
-        static_cast<std::size_t>(length) >= sizeof(line)) {
-        return;
-    }
-
-    pollfd output{STDERR_FILENO, POLLOUT, 0};
-    int ready;
-    do {
-        ready = poll(&output, 1, 0);
-    } while (ready == -1 && errno == EINTR);
-    if (ready <= 0 || !(output.revents & POLLOUT)) {
-        return;
-    }
-
-    const ssize_t written = write(
-        STDERR_FILENO,
-        line,
-        static_cast<std::size_t>(length)
-    );
-    (void)written;
+    logger.log({
+        LogLevel::Warn,
+        event,
+        request_id,
+        method,
+        client_ip,
+        reason,
+        -1,
+        -1,
+        connection_id
+    });
 }
 
 constexpr int BACKLOG = 10;
@@ -92,6 +73,31 @@ constexpr std::size_t MAX_CONFIGURED_OUTPUT_BYTES = 64 * 1024 * 1024;
 constexpr std::size_t MAX_RATE_ENTRIES = 1'000'000;
 constexpr std::uint64_t LISTENER_TOKEN = 1;
 constexpr std::uint64_t SIGNAL_TOKEN = 2;
+
+bool validMetricsPath(std::string_view path) {
+    if (path.empty()) {
+        return true;
+    }
+    if (path.size() > 128 || path.front() != '/' || path == "/health") {
+        return false;
+    }
+    return std::all_of(
+        path.begin(),
+        path.end(),
+        [](unsigned char character) {
+            return character >= 33 && character <= 126 &&
+                character != '?' && character != '#';
+        }
+    );
+}
+
+bool isMetricsRequestTarget(
+    std::string_view target,
+    std::string_view metrics_path
+) {
+    const std::size_t suffix = target.find_first_of("?#");
+    return target.substr(0, suffix) == metrics_path;
+}
 
 enum class EventKind {
     Client,
@@ -106,16 +112,22 @@ struct EventRegistration {
 struct ClientState {
     std::string input;
     std::string output;
+    std::string request_id;
+    std::string request_method;
 
     std::size_t sent = 0;
     bool read_closed = false;
     bool response_ready = false;
+    bool transport_error = false;
+    bool request_metrics_recorded = false;
+    int response_status = -1;
 
     int backend_fd = -1;
     std::uint64_t event_token = 0;
     std::string peer_ip;
     TimePoint last_activity;
     std::optional<TimePoint> request_started;
+    std::optional<TimePoint> request_started_at;
 };
 
 struct BackendState {
@@ -130,6 +142,7 @@ struct BackendState {
     bool request_sent = false;
     bool response_complete = false;
     std::uint64_t event_token = 0;
+    std::optional<TimePoint> response_started_at;
     std::optional<TimePoint> connect_deadline;
     std::optional<TimePoint> response_deadline;
 };
@@ -194,6 +207,46 @@ bool removeEpollRegistration(int epoll_fd, int fd) {
     return true;
 }
 
+void setResponseHeader(
+    cloudshield::http::HttpResponse& response,
+    std::string_view header_name,
+    std::string value
+) {
+    for (auto it = response.headers.begin(); it != response.headers.end();) {
+        std::string lower_name = it->first;
+        std::transform(
+            lower_name.begin(),
+            lower_name.end(),
+            lower_name.begin(),
+            [](unsigned char character) {
+                return static_cast<char>(std::tolower(character));
+            }
+        );
+        if (lower_name == header_name) {
+            it = response.headers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    response.headers[std::string(header_name)] = std::move(value);
+}
+
+void setClientResponse(
+    ClientState& client,
+    cloudshield::http::HttpResponse response
+) {
+    setResponseHeader(response, "X-Request-ID", client.request_id);
+    const int status = response.status_code;
+    std::string serialized =
+        cloudshield::http::serializeHttpResponse(response);
+    client.response_status = status;
+    client.output = std::move(serialized);
+    client.sent = 0;
+    client.response_ready = true;
+    client.request_started.reset();
+    client.last_activity = Clock::now();
+}
+
 void prepareResponse(
     ClientState& client,
     int status,
@@ -205,21 +258,20 @@ void prepareResponse(
     response.status_code = status;
     response.reason_phrase = std::string(reason);
     response.body = std::string(body);
-
-    client.output =
-        cloudshield::http::serializeHttpResponse(response);
-
-    client.sent = 0;
-    client.response_ready = true;
-    client.request_started.reset();
-    client.last_activity = Clock::now();
+    setClientResponse(client, std::move(response));
 }
 
-void rejectAcceptedClient(int client_fd, int status, std::string_view reason) {
+void rejectAcceptedClient(
+    int client_fd,
+    int status,
+    std::string_view reason,
+    std::string_view request_id
+) {
     cloudshield::http::HttpResponse response;
     response.status_code = status;
     response.reason_phrase = std::string(reason);
     response.body = "CloudShield: " + std::string(reason) + ".\n";
+    setResponseHeader(response, "X-Request-ID", std::string(request_id));
     const std::string output =
         cloudshield::http::serializeHttpResponse(response);
 
@@ -282,6 +334,12 @@ bool validResourceConfig(const TcpServerConfig& config) {
            cloudshield::security::isValidAuthenticationConfig(
                config.authentication
            ) &&
+           validMetricsPath(config.metrics_path) &&
+           (config.metrics_path.empty() ||
+            config.authentication.mode !=
+                cloudshield::security::AuthenticationMode::Disabled) &&
+           (config.log_output == "stdout" ||
+            config.log_output == "stderr") &&
            config.client_idle_timeout.count() > 0 &&
            config.client_idle_timeout <= MAX_TIMEOUT &&
            config.backend_connect_timeout.count() > 0 &&
@@ -296,7 +354,8 @@ bool closeBackend(
     int epoll_fd,
     int backend_fd,
     std::unordered_map<int, BackendState>& backends,
-    std::unordered_map<std::uint64_t, EventRegistration>& registrations
+    std::unordered_map<std::uint64_t, EventRegistration>& registrations,
+    Metrics& metrics
 );
 
 bool removeClient(
@@ -304,7 +363,9 @@ bool removeClient(
     int client_fd,
     std::unordered_map<int, ClientState>& clients,
     std::unordered_map<int, BackendState>& backends,
-    std::unordered_map<std::uint64_t, EventRegistration>& registrations
+    std::unordered_map<std::uint64_t, EventRegistration>& registrations,
+    Metrics& metrics,
+    const StructuredLogger& logger
 ) {
     const auto client_it = clients.find(client_fd);
 
@@ -318,8 +379,39 @@ bool removeClient(
             epoll_fd,
             client_it->second.backend_fd,
             backends,
-            registrations
+            registrations,
+            metrics
         );
+    }
+
+    ClientState& client = client_it->second;
+    if (client.transport_error) {
+        metrics.incrementClientDisconnects();
+    }
+    if (client.request_started_at && !client.request_metrics_recorded) {
+        const auto duration = std::chrono::duration_cast<
+            std::chrono::nanoseconds
+        >(Clock::now() - *client.request_started_at);
+        const int status =
+            client.response_status >= 0 ? client.response_status : 499;
+        const std::string_view method = client.request_method.empty()
+            ? std::string_view("OTHER")
+            : std::string_view(client.request_method);
+        metrics.recordHttpRequest(method, status, duration);
+        logger.log({
+            status >= 500 ? LogLevel::Error : LogLevel::Info,
+            "http_request",
+            client.request_id,
+            method,
+            client.peer_ip,
+            {},
+            status,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                duration
+            ).count(),
+            client.event_token
+        });
+        client.request_metrics_recorded = true;
     }
 
     cleanup_ok =
@@ -327,6 +419,7 @@ bool removeClient(
     registrations.erase(client_it->second.event_token);
     const bool close_ok = closeDescriptor(client_fd);
     clients.erase(client_it);
+    metrics.setActiveClientConnections(clients.size());
     return cleanup_ok && close_ok;
 }
 
@@ -365,7 +458,8 @@ bool closeBackend(
     int epoll_fd,
     int backend_fd,
     std::unordered_map<int, BackendState>& backends,
-    std::unordered_map<std::uint64_t, EventRegistration>& registrations
+    std::unordered_map<std::uint64_t, EventRegistration>& registrations,
+    Metrics& metrics
 ) {
     auto it = backends.find(backend_fd);
 
@@ -378,6 +472,7 @@ bool closeBackend(
     registrations.erase(it->second.event_token);
     const bool close_ok = closeDescriptor(backend_fd);
     backends.erase(it);
+    metrics.setActiveBackendConnections(backends.size());
     return cleanup_ok && close_ok;
 }
 
@@ -389,13 +484,19 @@ bool startProxy(
     std::unordered_map<int, BackendState>& backends,
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
     std::uint64_t& next_token,
-    const TcpServerConfig& config
+    const TcpServerConfig& config,
+    Metrics& metrics,
+    const StructuredLogger& logger
 ) {
     if (backends.size() >= config.max_backend_connections) {
         logSecurityEvent(
+            logger,
             "backend-connection-limit",
             client.peer_ip,
-            "maximum backend connections reached"
+            "maximum backend connections reached",
+            client.request_id,
+            client.request_method,
+            client.event_token
         );
         prepareResponse(
             client,
@@ -414,6 +515,7 @@ bool startProxy(
 
     if (connection.status ==
         cloudshield::proxy::ConnectStatus::Failed) {
+        metrics.incrementBackendConnectionFailures();
         prepareResponse(
             client,
             502,
@@ -436,6 +538,7 @@ bool startProxy(
     }
 
     if (!allocateEventToken(next_token, backend.event_token)) {
+        metrics.incrementBackendConnectionFailures();
         closeDescriptor(connection.fd);
         prepareResponse(
             client,
@@ -456,6 +559,7 @@ bool startProxy(
             connection.fd,
             &event
         ) == -1) {
+        metrics.incrementBackendConnectionFailures();
         closeDescriptor(connection.fd);
 
         prepareResponse(
@@ -474,6 +578,7 @@ bool startProxy(
         EventRegistration{connection.fd, EventKind::Backend}
     );
     backends.emplace(connection.fd, std::move(backend));
+    metrics.setActiveBackendConnections(backends.size());
     return true;
 }
 
@@ -484,7 +589,8 @@ bool finishBackend(
     std::unordered_map<int, ClientState>& clients,
     std::unordered_map<int, BackendState>& backends,
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
-    const TcpServerConfig& config
+    const TcpServerConfig& config,
+    Metrics& metrics
 ) {
     auto backend_it = backends.find(backend_fd);
 
@@ -496,7 +602,7 @@ bool finishBackend(
     auto client_it = clients.find(client_fd);
 
     if (client_it == clients.end()) {
-        closeBackend(epoll_fd, backend_fd, backends, registrations);
+        closeBackend(epoll_fd, backend_fd, backends, registrations, metrics);
         return false;
     }
 
@@ -504,24 +610,37 @@ bool finishBackend(
         cloudshield::proxy::parseBackendResponse(
             backend_it->second.response
         );
+    if (backend_it->second.response_started_at) {
+        metrics.recordBackendResponse(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() -
+                *backend_it->second.response_started_at
+            )
+        );
+    }
 
     if (parsed.status ==
         cloudshield::proxy::BackendParseStatus::Complete) {
-        client_it->second.output =
-            cloudshield::http::serializeHttpResponse(
-                parsed.response
-            );
-        if (client_it->second.output.size() > config.max_output_bytes) {
+        cloudshield::http::HttpResponse response = parsed.response;
+        setResponseHeader(response, "X-Request-ID", client_it->second.request_id);
+        std::string serialized =
+            cloudshield::http::serializeHttpResponse(response);
+        if (serialized.size() > config.max_output_bytes) {
+            metrics.incrementOutputBufferLimitRejections();
             prepareResponse(
                 client_it->second,
                 502,
                 "Bad Gateway",
                 "CloudShield: backend response exceeds configured limit.\n"
             );
+        } else {
+            client_it->second.response_status = response.status_code;
+            client_it->second.output = std::move(serialized);
+            client_it->second.sent = 0;
+            client_it->second.response_ready = true;
+            client_it->second.request_started.reset();
+            client_it->second.last_activity = Clock::now();
         }
-        client_it->second.sent = 0;
-        client_it->second.response_ready = true;
-        client_it->second.last_activity = Clock::now();
     } else {
         prepareResponse(
             client_it->second,
@@ -532,9 +651,8 @@ bool finishBackend(
     }
 
     client_it->second.backend_fd = -1;
-    client_it->second.request_started.reset();
 
-    closeBackend(epoll_fd, backend_fd, backends, registrations);
+    closeBackend(epoll_fd, backend_fd, backends, registrations, metrics);
 
     return updateInterest(
         epoll_fd,
@@ -548,15 +666,21 @@ void processHttpRequest(
     int epoll_fd,
     int client_fd,
     ClientState& client,
+    std::unordered_map<int, ClientState>& clients,
     std::unordered_map<int, BackendState>& backends,
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
     std::uint64_t& next_token,
     cloudshield::security::TokenBucketLimiter& rate_limiter,
     cloudshield::security::JwtRevocationStore& jwt_revocations,
-    const TcpServerConfig& config
+    const TcpServerConfig& config,
+    Metrics& metrics,
+    const StructuredLogger& logger
 ) {
     if (!client.request_started) {
         client.request_started = Clock::now();
+        if (!client.request_started_at) {
+            client.request_started_at = client.request_started;
+        }
     }
 
     const auto result =
@@ -572,9 +696,13 @@ void processHttpRequest(
 
     if (result.status == ParseStatus::BadRequest) {
         logSecurityEvent(
+            logger,
             "malformed-request",
             client.peer_ip,
-            "HTTP request parser rejected input"
+            "HTTP request parser rejected input",
+            client.request_id,
+            client.request_method,
+            client.event_token
         );
         prepareResponse(
             client,
@@ -587,9 +715,13 @@ void processHttpRequest(
 
     if (result.status == ParseStatus::HeaderTooLarge) {
         logSecurityEvent(
+            logger,
             "malformed-request",
             client.peer_ip,
-            "HTTP header size limit exceeded"
+            "HTTP header size limit exceeded",
+            client.request_id,
+            client.request_method,
+            client.event_token
         );
         prepareResponse(
             client,
@@ -602,9 +734,13 @@ void processHttpRequest(
 
     if (result.status == ParseStatus::RequestTooLarge) {
         logSecurityEvent(
+            logger,
             "malformed-request",
             client.peer_ip,
-            "HTTP request size limit exceeded"
+            "HTTP request size limit exceeded",
+            client.request_id,
+            client.request_method,
+            client.event_token
         );
         prepareResponse(
             client,
@@ -618,9 +754,13 @@ void processHttpRequest(
     if (result.status == ParseStatus::Incomplete) {
         if (client.read_closed) {
             logSecurityEvent(
+                logger,
                 "malformed-request",
                 client.peer_ip,
-                "client closed before completing the request"
+                "client closed before completing the request",
+                client.request_id,
+                client.request_method,
+                client.event_token
             );
             prepareResponse(
                 client,
@@ -633,13 +773,52 @@ void processHttpRequest(
     }
 
     if (result.status == ParseStatus::Complete) {
+        client.request_method = result.request.method;
+        const auto request_id_header =
+            result.request.headers.find("x-request-id");
+        if (result.request.duplicate_headers.contains("x-request-id") ||
+            (request_id_header != result.request.headers.end() &&
+             !cloudshield::observability::isValidRequestId(
+                 request_id_header->second
+             ))) {
+            logger.log({
+                LogLevel::Warn,
+                "invalid_request_id",
+                client.request_id,
+                client.request_method,
+                client.peer_ip,
+                result.request.duplicate_headers.contains("x-request-id")
+                    ? "duplicate request ID headers ignored"
+                    : "invalid request ID ignored",
+                -1,
+                -1,
+                client.event_token
+            });
+        }
+        client.request_id =
+            cloudshield::observability::selectRequestId(
+                result.request,
+                client.request_id
+            );
+        const bool metrics_request =
+            !config.metrics_path.empty() &&
+            isMetricsRequestTarget(
+                result.request.target,
+                config.metrics_path
+            );
+
         const auto decision =
             rate_limiter.consume(client.peer_ip, Clock::now());
         if (!decision.allowed) {
+            metrics.incrementRateLimitRejections();
             logSecurityEvent(
+                logger,
                 "rate-limit-violation",
                 client.peer_ip,
-                "token bucket depleted"
+                "token bucket depleted",
+                client.request_id,
+                client.request_method,
+                client.event_token
             );
             const auto retry_seconds =
                 std::chrono::ceil<std::chrono::seconds>(
@@ -651,12 +830,7 @@ void processHttpRequest(
             response.body = "CloudShield: request rate exceeded.\n";
             response.headers["Retry-After"] =
                 std::to_string(std::max<std::int64_t>(retry_seconds, 1));
-            client.output =
-                cloudshield::http::serializeHttpResponse(response);
-            client.sent = 0;
-            client.response_ready = true;
-            client.request_started.reset();
-            client.last_activity = Clock::now();
+            setClientResponse(client, std::move(response));
             return;
         }
 
@@ -664,17 +838,32 @@ void processHttpRequest(
             cloudshield::security::authorizeRequest(
                 result.request,
                 config.authentication,
-                &jwt_revocations
+                &jwt_revocations,
+                metrics_request
             );
         if (access.status !=
             cloudshield::security::AccessStatus::Allowed) {
             const bool forbidden =
                 access.status ==
                 cloudshield::security::AccessStatus::Forbidden;
+            if (forbidden) {
+                metrics.incrementAuthorizationFailures();
+            } else {
+                metrics.incrementAuthenticationFailures();
+                if (access.reason == "invalid bearer token") {
+                    metrics.incrementJwtVerificationFailures();
+                } else if (access.reason == "revoked bearer token") {
+                    metrics.incrementRevokedJwtRejections();
+                }
+            }
             logSecurityEvent(
+                logger,
                 forbidden ? "authorization-failure" : "authentication-failure",
                 client.peer_ip,
-                access.reason
+                access.reason,
+                client.request_id,
+                client.request_method,
+                client.event_token
             );
             cloudshield::http::HttpResponse response =
                 cloudshield::http::makeErrorResponse(
@@ -690,40 +879,88 @@ void processHttpRequest(
                     cloudshield::security::AuthenticationMode::ApiKeyOrJwt) {
                 response.headers["WWW-Authenticate"] = "Bearer";
             }
-            client.output =
-                cloudshield::http::serializeHttpResponse(response);
-            client.sent = 0;
-            client.response_ready = true;
-            client.request_started.reset();
-            client.last_activity = Clock::now();
+            setClientResponse(client, std::move(response));
+            return;
+        }
+
+        if (metrics_request) {
+            cloudshield::http::HttpResponse response;
+            if (result.request.method != "GET") {
+                response = cloudshield::http::makeErrorResponse(
+                    405,
+                    "CloudShield: metrics endpoint only supports GET.\n"
+                );
+                response.headers["Allow"] = "GET";
+            } else {
+                std::size_t input_buffer_bytes = 0;
+                std::size_t output_buffer_bytes = 0;
+                std::size_t maximum_client_output = 0;
+                for (const auto& [fd, active_client] : clients) {
+                    (void)fd;
+                    input_buffer_bytes += active_client.input.size();
+                    const std::size_t pending_output =
+                        active_client.output.size() -
+                        active_client.sent;
+                    output_buffer_bytes += pending_output;
+                    maximum_client_output = std::max(
+                        maximum_client_output,
+                        pending_output
+                    );
+                }
+                for (const auto& [fd, backend] : backends) {
+                    (void)fd;
+                    input_buffer_bytes += backend.response.size();
+                    output_buffer_bytes +=
+                        backend.request.size() - backend.sent;
+                }
+                metrics.setConnectionDiagnostics(
+                    clients.size(),
+                    backends.size(),
+                    input_buffer_bytes,
+                    output_buffer_bytes,
+                    maximum_client_output
+                );
+                response.content_type =
+                    "text/plain; version=0.0.4; charset=utf-8";
+                response.body = metrics.renderPrometheus();
+            }
+            setClientResponse(client, std::move(response));
+            if (client.output.size() > config.max_output_bytes) {
+                metrics.incrementOutputBufferLimitRejections();
+                prepareResponse(
+                    client,
+                    500,
+                    "Internal Server Error",
+                    "CloudShield: metrics output exceeds configured limit.\n"
+                );
+            }
             return;
         }
 
         // Forward API requests to the Node.js backend.
-        if (result.request.target.starts_with("/api/")) {
+        auto backend_request = result.request;
+        backend_request.headers["x-request-id"] = client.request_id;
+        backend_request.duplicate_headers.erase("x-request-id");
+        if (backend_request.target.starts_with("/api/")) {
             startProxy(
                 epoll_fd,
                 client_fd,
                 client,
-                result.request,
+                backend_request,
                 backends,
                 registrations,
                 next_token,
-                config
+                config,
+                metrics,
+                logger
             );
             return;
         }
 
         // Handle non-API requests using the local router.
         const auto response =
-            cloudshield::router::routeRequest(result.request);
-
-        client.output =
-            cloudshield::http::serializeHttpResponse(response);
-
-        client.sent = 0;
-        client.response_ready = true;
-        client.request_started.reset();
+            cloudshield::router::routeRequest(backend_request);
+        setClientResponse(client, response);
     }
 }
 
@@ -734,7 +971,9 @@ void handleBackendEvent(
     std::unordered_map<int, ClientState>& clients,
     std::unordered_map<int, BackendState>& backends,
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
-    const TcpServerConfig& config
+    const TcpServerConfig& config,
+    Metrics& metrics,
+    const StructuredLogger& logger
 ) {
     auto backend_it = backends.find(backend_fd);
     if (backend_it == backends.end()) {
@@ -746,7 +985,13 @@ void handleBackendEvent(
     auto client_it = clients.find(client_fd);
 
     if (client_it == clients.end()) {
-        closeBackend(epoll_fd, backend_fd, backends, registrations);
+        closeBackend(
+            epoll_fd,
+            backend_fd,
+            backends,
+            registrations,
+            metrics
+        );
         return;
     }
 
@@ -797,6 +1042,7 @@ void handleBackendEvent(
 
             if (sent == -1 &&
                 (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                metrics.incrementOutputBackpressureEvents();
                 break;
             }
 
@@ -807,6 +1053,7 @@ void handleBackendEvent(
         if (!failed && backend.sent == backend.request.size() &&
             !backend.request_sent) {
             backend.request_sent = true;
+            backend.response_started_at = Clock::now();
             backend.response_deadline =
                 Clock::now() + config.backend_response_timeout;
             epoll_event backend_event{};
@@ -839,6 +1086,7 @@ void handleBackendEvent(
                 if (backend.response.size() > config.max_output_bytes ||
                     chunk_size >
                         config.max_output_bytes - backend.response.size()) {
+                    metrics.incrementOutputBufferLimitRejections();
                     failed = true;
                     break;
                 }
@@ -891,14 +1139,30 @@ void handleBackendEvent(
     }
 
     if (failed) {
+        metrics.incrementBackendConnectionFailures();
         client_it->second.backend_fd = -1;
+        logSecurityEvent(
+            logger,
+            "backend-communication-failure",
+            client_it->second.peer_ip,
+            "backend socket failed while connecting or exchanging data",
+            client_it->second.request_id,
+            client_it->second.request_method,
+            client_it->second.event_token
+        );
         prepareResponse(
             client_it->second,
             502,
             "Bad Gateway",
             "CloudShield: backend communication failed.\n"
         );
-        closeBackend(epoll_fd, backend_fd, backends, registrations);
+        closeBackend(
+            epoll_fd,
+            backend_fd,
+            backends,
+            registrations,
+            metrics
+        );
 
         if (!updateInterest(epoll_fd, client_fd, client_it->second)) {
             removeClient(
@@ -906,7 +1170,9 @@ void handleBackendEvent(
                 client_fd,
                 clients,
                 backends,
-                registrations
+                registrations,
+                metrics,
+                logger
             );
         }
         return;
@@ -919,14 +1185,17 @@ void handleBackendEvent(
             clients,
             backends,
             registrations,
-            config
+            config,
+            metrics
         )) {
         removeClient(
             epoll_fd,
             client_fd,
             clients,
             backends,
-            registrations
+            registrations,
+            metrics,
+            logger
         );
     }
 }
@@ -985,7 +1254,9 @@ void expireConnections(
     std::unordered_map<int, BackendState>& backends,
     std::unordered_map<std::uint64_t, EventRegistration>& registrations,
     const TcpServerConfig& config,
-    TimePoint now
+    TimePoint now,
+    Metrics& metrics,
+    const StructuredLogger& logger
 ) {
     std::vector<int> expired_backends;
     expired_backends.reserve(backends.size());
@@ -1015,16 +1286,27 @@ void expireConnections(
         const int client_fd = backend_it->second.client_fd;
         auto client_it = clients.find(client_fd);
         if (client_it == clients.end()) {
-            closeBackend(epoll_fd, backend_fd, backends, registrations);
+            closeBackend(
+                epoll_fd,
+                backend_fd,
+                backends,
+                registrations,
+                metrics
+            );
             continue;
         }
 
         client_it->second.backend_fd = -1;
         client_it->second.last_activity = now;
+        metrics.incrementTimeout("backend");
         logSecurityEvent(
+            logger,
             "backend-timeout",
             client_it->second.peer_ip,
-            "backend connect, response, or request deadline exceeded"
+            "backend connect, response, or request deadline exceeded",
+            client_it->second.request_id,
+            client_it->second.request_method,
+            client_it->second.event_token
         );
         prepareResponse(
             client_it->second,
@@ -1032,14 +1314,22 @@ void expireConnections(
             "Gateway Timeout",
             "CloudShield: backend request timed out.\n"
         );
-        closeBackend(epoll_fd, backend_fd, backends, registrations);
+        closeBackend(
+            epoll_fd,
+            backend_fd,
+            backends,
+            registrations,
+            metrics
+        );
         if (!updateInterest(epoll_fd, client_fd, client_it->second)) {
             removeClient(
                 epoll_fd,
                 client_fd,
                 clients,
                 backends,
-                registrations
+                registrations,
+                metrics,
+                logger
             );
         }
     }
@@ -1061,6 +1351,7 @@ void expireConnections(
         }
 
         if (client.request_started && !client.response_ready) {
+            metrics.incrementTimeout(request_expired ? "request" : "client");
             client.last_activity = now;
             prepareResponse(
                 client,
@@ -1072,6 +1363,7 @@ void expireConnections(
                 expired_clients.push_back(fd);
             }
         } else {
+            metrics.incrementTimeout(request_expired ? "request" : "client");
             expired_clients.push_back(fd);
         }
     }
@@ -1082,7 +1374,9 @@ void expireConnections(
             client_fd,
             clients,
             backends,
-            registrations
+            registrations,
+            metrics,
+            logger
         );
     }
 }
@@ -1095,6 +1389,11 @@ int runTcpServer(const TcpServerConfig& config) {
         std::cerr << "Invalid gateway configuration\n";
         return 2;
     }
+
+    const int log_fd =
+        config.log_output == "stdout" ? STDOUT_FILENO : STDERR_FILENO;
+    const StructuredLogger logger(config.log_level, log_fd);
+    Metrics metrics;
 
     const auto filter_mode =
         cloudshield::security::parseIpFilterMode(config.ip_filter_mode);
@@ -1287,6 +1586,8 @@ int runTcpServer(const TcpServerConfig& config) {
     std::unordered_map<int, BackendState> backends;
     std::unordered_map<std::uint64_t, EventRegistration> registrations;
     std::uint64_t next_token = SIGNAL_TOKEN + 1;
+    metrics.setActiveClientConnections(0);
+    metrics.setActiveBackendConnections(0);
 
     std::cout << "LISTENING_PORT="
               << ntohs(server_addr.sin_port) << std::endl;
@@ -1321,9 +1622,12 @@ int runTcpServer(const TcpServerConfig& config) {
             backends,
             registrations,
             config,
-            now
+            now,
+            metrics,
+            logger
         );
 
+        const TimePoint epoll_wait_started = Clock::now();
         int count = epoll_wait(
             epoll_fd,
             events,
@@ -1336,14 +1640,26 @@ int runTcpServer(const TcpServerConfig& config) {
                 Clock::now()
             )
         );
+        metrics.recordEpollWait(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - epoll_wait_started
+            ),
+            count > 0 ? static_cast<std::size_t>(count) : 0
+        );
 
         if (count == -1) {
             if (errno == EINTR) {
                 continue;
             }
 
-            std::cerr << "epoll_wait() failed: "
-                      << std::strerror(errno) << '\n';
+            logger.log({
+                LogLevel::Error,
+                "epoll_wait_failed",
+                {},
+                {},
+                {},
+                std::strerror(errno)
+            });
             exit_code = 1;
             break;
         }
@@ -1373,7 +1689,10 @@ int runTcpServer(const TcpServerConfig& config) {
                     continue;
                 }
 
-                std::cerr << "Failed to read shutdown signal\n";
+                logger.log({
+                    LogLevel::Error,
+                    "shutdown_signal_read_failed"
+                });
                 exit_code = 1;
                 running = false;
                 break;
@@ -1381,7 +1700,10 @@ int runTcpServer(const TcpServerConfig& config) {
 
             if (token == LISTENER_TOKEN) {
                 if (flags & (EPOLLERR | EPOLLHUP)) {
-                    std::cerr << "Listening socket error\n";
+                    logger.log({
+                        LogLevel::Error,
+                        "listener_socket_error"
+                    });
                     exit_code = 1;
                     running = false;
                     break;
@@ -1416,11 +1738,19 @@ int runTcpServer(const TcpServerConfig& config) {
                             continue;
                         }
 
-                        std::cerr << "accept4() failed: "
-                                  << std::strerror(errno) << '\n';
+                        metrics.incrementConnectionFailures();
+                        logger.log({
+                            LogLevel::Error,
+                            "accept_failed",
+                            {},
+                            {},
+                            {},
+                            std::strerror(errno)
+                        });
                         break;
                     }
 
+                    metrics.incrementAcceptedConnections();
                     ClientState client;
                     char ip[INET_ADDRSTRLEN]{};
                     if (inet_ntop(
@@ -1429,35 +1759,77 @@ int runTcpServer(const TcpServerConfig& config) {
                             ip,
                             sizeof(ip)
                         ) == nullptr) {
+                        metrics.incrementConnectionFailures();
                         closeDescriptor(client_fd);
                         continue;
                     }
                     client.peer_ip = ip;
+                    const auto request_id =
+                        cloudshield::observability::generateRequestId();
+                    if (!request_id) {
+                        metrics.incrementConnectionFailures();
+                        logger.log({
+                            LogLevel::Error,
+                            "request_id_generation_failed"
+                        });
+                        rejectAcceptedClient(
+                            client_fd,
+                            500,
+                            "Internal Server Error",
+                            {}
+                        );
+                        continue;
+                    }
+                    client.request_id = *request_id;
+                    if (!allocateEventToken(next_token, client.event_token)) {
+                        metrics.incrementConnectionFailures();
+                        closeDescriptor(client_fd);
+                        logger.log({
+                            LogLevel::Error,
+                            "connection_id_exhausted",
+                            client.request_id,
+                            {},
+                            client.peer_ip
+                        });
+                        continue;
+                    }
 
                     if (!ip_filter.allows(client.peer_ip)) {
+                        metrics.incrementBlockedIpRequests();
                         logSecurityEvent(
+                            logger,
                             "blocked-ip",
                             client.peer_ip,
-                            "peer denied by configured IPv4 policy"
+                            "peer denied by configured IPv4 policy",
+                            client.request_id,
+                            {},
+                            client.event_token
                         );
                         rejectAcceptedClient(
                             client_fd,
                             403,
-                            "Forbidden"
+                            "Forbidden",
+                            client.request_id
                         );
                         continue;
                     }
 
                     if (clients.size() >= config.max_clients) {
+                        metrics.incrementConnectionFailures();
                         logSecurityEvent(
+                            logger,
                             "client-connection-limit",
                             client.peer_ip,
-                            "maximum client connections reached"
+                            "maximum client connections reached",
+                            client.request_id,
+                            {},
+                            client.event_token
                         );
                         rejectAcceptedClient(
                             client_fd,
                             503,
-                            "Service Unavailable"
+                            "Service Unavailable",
+                            client.request_id
                         );
                         continue;
                     }
@@ -1470,19 +1842,23 @@ int runTcpServer(const TcpServerConfig& config) {
                             &config.client_send_buffer_bytes,
                             sizeof(config.client_send_buffer_bytes)
                         ) == -1) {
-                        std::cerr << "Client SO_SNDBUF configuration failed: "
-                                  << std::strerror(errno) << '\n';
+                        metrics.incrementConnectionFailures();
+                        logger.log({
+                            LogLevel::Error,
+                            "client_socket_configuration_failed",
+                            client.request_id,
+                            {},
+                            client.peer_ip,
+                            std::strerror(errno),
+                            -1,
+                            -1,
+                            client.event_token
+                        });
                         closeDescriptor(client_fd);
                         continue;
                     }
 
                     client.last_activity = Clock::now();
-
-                    if (!allocateEventToken(next_token, client.event_token)) {
-                        closeDescriptor(client_fd);
-                        std::cerr << "Event token space exhausted\n";
-                        continue;
-                    }
 
                     epoll_event client_event{};
                     client_event.events = EPOLLIN | EPOLLRDHUP;
@@ -1494,8 +1870,18 @@ int runTcpServer(const TcpServerConfig& config) {
                             client_fd,
                             &client_event
                         ) == -1) {
-                        std::cerr << "Client registration failed: "
-                                  << std::strerror(errno) << '\n';
+                        metrics.incrementConnectionFailures();
+                        logger.log({
+                            LogLevel::Error,
+                            "client_registration_failed",
+                            client.request_id,
+                            {},
+                            client.peer_ip,
+                            std::strerror(errno),
+                            -1,
+                            -1,
+                            client.event_token
+                        });
                         closeDescriptor(client_fd);
                         continue;
                     }
@@ -1504,8 +1890,19 @@ int runTcpServer(const TcpServerConfig& config) {
                         client.event_token,
                         EventRegistration{client_fd, EventKind::Client}
                     );
+                    logger.log({
+                        LogLevel::Debug,
+                        "client_accepted",
+                        client.request_id,
+                        {},
+                        client.peer_ip,
+                        {},
+                        -1,
+                        -1,
+                        client.event_token
+                    });
                     clients.emplace(client_fd, std::move(client));
-                    std::cout << "Client connected: " << ip << '\n';
+                    metrics.setActiveClientConnections(clients.size());
                 }
 
                 continue;
@@ -1525,7 +1922,9 @@ int runTcpServer(const TcpServerConfig& config) {
                     clients,
                     backends,
                     registrations,
-                    config
+                    config,
+                    metrics,
+                    logger
                 );
                 continue;
             }
@@ -1540,6 +1939,7 @@ int runTcpServer(const TcpServerConfig& config) {
 
             bool close_connection =
                 (flags & (EPOLLERR | EPOLLHUP)) != 0;
+            client.transport_error = close_connection;
 
             // Read until EAGAIN, EOF, or an error.
             // Also drain pending data on a half-close event.
@@ -1572,12 +1972,15 @@ int runTcpServer(const TcpServerConfig& config) {
                             epoll_fd,
                             fd,
                             client,
+                            clients,
                             backends,
                             registrations,
                             next_token,
                             rate_limiter,
                             jwt_revocations,
-                            config
+                            config,
+                            metrics,
+                            logger
                         );
 
                         if (client.input.size() > config.max_request_bytes &&
@@ -1599,7 +2002,9 @@ int runTcpServer(const TcpServerConfig& config) {
 
                     if (received == 0) {
                         client.read_closed = true;
-                        std::cout << "Client finished sending\n";
+                        if (client.input.empty()) {
+                            client.transport_error = true;
+                        }
                         break;
                     }
 
@@ -1612,8 +2017,18 @@ int runTcpServer(const TcpServerConfig& config) {
                         break;
                     }
 
-                    std::cerr << "recv() failed: "
-                              << std::strerror(errno) << '\n';
+                    client.transport_error = true;
+                    logger.log({
+                        LogLevel::Warn,
+                        "client_receive_failed",
+                        client.request_id,
+                        client.request_method,
+                        client.peer_ip,
+                        std::strerror(errno),
+                        -1,
+                        -1,
+                        client.event_token
+                    });
 
                     close_connection = true;
                     break;
@@ -1622,7 +2037,8 @@ int runTcpServer(const TcpServerConfig& config) {
                 // Re-evaluate an incomplete request after EOF.
                 if (!close_connection &&
                     client.read_closed &&
-                    !client.response_ready) {
+                    !client.response_ready &&
+                    client.backend_fd == -1) {
 
                     if (client.input.empty()) {
                         close_connection = true;
@@ -1631,12 +2047,15 @@ int runTcpServer(const TcpServerConfig& config) {
                             epoll_fd,
                             fd,
                             client,
+                            clients,
                             backends,
                             registrations,
                             next_token,
                             rate_limiter,
                             jwt_revocations,
-                            config
+                            config,
+                            metrics,
+                            logger
                         );
                     }
                 }
@@ -1668,11 +2087,22 @@ int runTcpServer(const TcpServerConfig& config) {
                     if (sent == -1 &&
                         (errno == EAGAIN ||
                          errno == EWOULDBLOCK)) {
+                        metrics.incrementOutputBackpressureEvents();
                         break;
                     }
 
-                    std::cerr << "send() failed: "
-                              << std::strerror(errno) << '\n';
+                    client.transport_error = true;
+                    logger.log({
+                        LogLevel::Warn,
+                        "client_send_failed",
+                        client.request_id,
+                        client.request_method,
+                        client.peer_ip,
+                        std::strerror(errno),
+                        -1,
+                        -1,
+                        client.event_token
+                    });
 
                     close_connection = true;
                     break;
@@ -1688,8 +2118,18 @@ int runTcpServer(const TcpServerConfig& config) {
 
             if (!close_connection &&
                 !updateInterest(epoll_fd, fd, client)) {
-                std::cerr << "epoll_ctl(MOD) failed: "
-                          << std::strerror(errno) << '\n';
+                metrics.incrementConnectionFailures();
+                logger.log({
+                    LogLevel::Error,
+                    "client_epoll_update_failed",
+                    client.request_id,
+                    client.request_method,
+                    client.peer_ip,
+                    std::strerror(errno),
+                    -1,
+                    -1,
+                    client.event_token
+                });
                 close_connection = true;
             }
 
@@ -1699,7 +2139,9 @@ int runTcpServer(const TcpServerConfig& config) {
                     fd,
                     clients,
                     backends,
-                    registrations
+                    registrations,
+                    metrics,
+                    logger
                 );
             }
         }
@@ -1712,7 +2154,9 @@ int runTcpServer(const TcpServerConfig& config) {
             clients.begin()->first,
             clients,
             backends,
-            registrations
+            registrations,
+            metrics,
+            logger
         ) && cleanup_ok;
     }
 
@@ -1721,12 +2165,16 @@ int runTcpServer(const TcpServerConfig& config) {
             epoll_fd,
             backends.begin()->first,
             backends,
-            registrations
+            registrations,
+            metrics
         ) && cleanup_ok;
     }
 
     if (!registrations.empty() || !clients.empty() || !backends.empty()) {
-        std::cerr << "Connection cleanup left active registrations\n";
+        logger.log({
+            LogLevel::Error,
+            "connection_cleanup_incomplete"
+        });
         cleanup_ok = false;
     }
 

@@ -45,6 +45,9 @@ add_executable(cloudshield
     src/security/ipv4_access_control.cpp
     src/security/authentication.cpp
     src/security/jwt.cpp
+    src/observability/metrics.cpp
+    src/observability/logger.cpp
+    src/observability/request_id.cpp
 )
 
 target_include_directories(cloudshield
@@ -207,7 +210,34 @@ add_test(
     COMMAND jwt_revocation_test
 )
 
+add_executable(
+    observability_test
+    tests/unit/observability_test.cpp
+    src/observability/metrics.cpp
+    src/observability/logger.cpp
+    src/observability/request_id.cpp
+)
+target_include_directories(
+    observability_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(
+    observability_test
+    PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json
+)
+add_test(
+    NAME ObservabilityTests
+    COMMAND observability_test
+)
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+add_test(
+    NAME BenchmarkHttpClientTests
+    COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark/benchmark_http_test.py
+)
 
 add_test(
     NAME NetworkLifecycleIntegration

@@ -58,9 +58,12 @@ command-line options. The defaults are:
 | `--rate-entry-ttl-ms` | `300000` | Inactive token bucket expiration |
 | `--ip-filter-mode` | `off` | `off`, `allow`, or `block` |
 | `--ip-filter-addresses` | empty | Comma-separated exact IPv4 addresses |
+| `--metrics-path` | `off` | Exact metrics endpoint path; disabled unless configured and authenticated |
+| `--log-level` | `info` | Minimum structured log level: `debug`, `info`, `warn`, or `error` |
+| `--log-output` | `stderr` | Structured log destination: `stdout` or `stderr` |
 | `--auth-mode` | `off` | `off`, `api-key`, `jwt`, or `either` |
 | `--auth-protected-routes` | `/api/` | Comma-separated protected path prefixes |
-| `--auth-public-routes` | `/health` | Comma-separated public path prefixes; takes precedence |
+| `--auth-public-routes` | `/health` | Comma-separated public path prefixes; RBAC always overrides public prefixes |
 | `--route-role` | none | Comma-separated `path-prefix=role` rules |
 | `--route-method-role` | none | Comma-separated `METHOD:path-prefix=role\|role` policies |
 | `--jwt-issuer` | unset | Required `iss` claim when configured |
@@ -293,17 +296,141 @@ and does not handle interim responses or `HEAD` framing. A larger configured
 output limit does not raise those parser ceilings.
 
 Security events are emitted as concise JSON lines with a millisecond
-timestamp, level, event, peer IP, and fixed reason. Request bodies, tokens,
-authorization headers, and credentials are not logged. Rate limiting is
-per-source-IP only and does not include per-route policies. IP filters support
-exact IPv4 matching only. There is no trusted-proxy identity handling.
+timestamp, level, event, request ID, method, status, duration, and connection
+identifier where available. Request bodies, tokens, authorization headers,
+and credentials are not logged. Rate limiting is per-source-IP only and does
+not include per-route policies. IP filters support exact IPv4 matching only.
+There is no trusted-proxy identity handling.
+
+## Observability and monitoring
+
+The event loop updates a fixed-size metrics collector without a global lock or
+per-request label maps. Method labels use a bounded set (`GET`, `POST`, `PUT`,
+`PATCH`, `DELETE`, `HEAD`, `OPTIONS`, and `OTHER`); response status codes are
+bounded to HTTP status values. No metric includes a raw IP, URL, request ID,
+token, or API key. Histograms use fixed buckets. The exported p50/p90/p95/p99
+values are approximate upper bounds derived from those buckets. The
+requests-per-second gauge is a trailing 60-second mean.
+
+Metrics are disabled by default. Configure a path to enable the endpoint:
+
+```sh
+export CLOUDSHIELD_JWT_SECRET="$(openssl rand -hex 32)"
+build/gateway/cloudshield \
+  --auth-mode jwt \
+  --metrics-path /metrics \
+  --log-level info \
+  --log-output stderr
+```
+
+An enabled metrics endpoint is always protected, even if a public route prefix
+matches it. The configured authentication mode must be enabled; requests
+without valid credentials receive `401`, and role policies can further
+restrict access with `--route-role` or `--route-method-role`. Use a scrape-only
+credential. `/metrics` is an example path; `--metrics-path off` disables it.
+The response uses Prometheus text exposition format version 0.0.4.
+
+Example Prometheus scrape configuration for a gateway using JWT authentication
+(the credentials file contains a valid bearer JWT without the `Bearer` prefix):
+
+```yaml
+scrape_configs:
+  - job_name: cloudshield
+    metrics_path: /metrics
+    scrape_interval: 15s
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/cloudshield-metrics.jwt
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+```
+
+Counters include requests, statuses, connection setup failures, security
+rejections, timeouts, output backpressure, and epoll activity. Gauges include
+active clients/backends, tracked gateway file descriptors, and buffered output
+bytes. Backend latency is measured with `steady_clock`. The file-descriptor
+gauge counts the gateway listener, epoll descriptor, signal descriptor, and
+active sockets; it excludes standard streams and any unrelated process
+descriptors. Counters and histograms reset on process restart.
+Requests abandoned by the client before CloudShield can generate a response
+are recorded with the synthetic status `499` so they remain visible in request
+counts and latency metrics.
+
+### Structured logs
+
+`--log-level` accepts `debug`, `info`, `warn`, and `error`; `--log-output`
+selects stdout or stderr. Each emitted record is one JSON line with an epoch
+millisecond `timestamp`, `level`, and `event`; request-related records also
+include validated `request_id`, bounded `method`, response `status`,
+`duration_ms`, and `connection_id`. Security records may include the peer IPv4
+address and a fixed reason. Query strings, headers, bodies, API keys, and JWTs
+are deliberately omitted. JSON escaping prevents newline and quote injection.
+Writes are best-effort and non-blocking with respect to a full output stream;
+records can be dropped if the destination is not writable.
+
+### Request IDs
+
+For each accepted connection, the gateway creates a random 128-bit ID using
+OpenSSL's secure random generator. A single incoming `X-Request-ID` is reused
+only when it is 1–64 ASCII letters, digits, `.`, `_`, or `-`; invalid or
+duplicate values are ignored and replaced with the generated ID. The selected
+ID is returned in `X-Request-ID`, included in request logs, and forwarded to
+the backend under that header. The gateway replaces any client-provided
+backend value rather than trusting it.
+
+### Benchmarking
+
+`gateway/tests/benchmark/benchmark_http.py` is a standard-library-only client;
+it is not a production dependency. It opens one connection per request to
+match CloudShield's one-request-per-connection behavior. Example:
+
+```sh
+python3 gateway/tests/benchmark/benchmark_http.py \
+  --url http://127.0.0.1:8080/health \
+  --scenario local-health \
+  --seconds 10 \
+  --concurrency 4 \
+  --gateway-pid "$GATEWAY_PID"
+```
+
+The JSON result contains requests/second, mean and sampled p50/p95/p99 latency
+(the mean uses every completed request; quantiles use the bounded sample),
+status counts, error count/rate, and (when `--gateway-pid` is supplied) sampled
+gateway CPU percentage and peak resident memory from Linux `/proc`. Latency
+sampling is bounded by `--max-latency-samples`. Record the host/CPU, OS,
+compiler/build type, gateway/backend configuration, concurrency, duration, and
+warm-up conditions alongside any result. Do not treat local runs as production
+capacity claims.
+
+Run the same command against `/api/hello` with the Node.js backend for reverse
+proxy behavior. For API-key authentication, set a disposable test key in
+`CLOUDSHIELD_API_KEY`, start with `--auth-mode api-key`, and add
+`--header-env X-API-Key=CLOUDSHIELD_API_KEY`. For JWT, use
+`--auth-mode jwt`, a test `CLOUDSHIELD_JWT_SECRET`, and
+`--header-env Authorization=CLOUDSHIELD_BENCHMARK_AUTHORIZATION` where the
+latter contains `Bearer ` followed by a valid test token. To measure
+rate-limit rejection, restart with
+`--rate-per-second 5 --rate-burst 10`; `429` responses are counted as errors.
+Increase `--concurrency` for concurrent clients. To measure backend failures,
+point the gateway at an unused local backend port and benchmark `/api/hello`.
+Use separate, repeatable runs for each scenario and compare the same machine
+and configuration; the project does not claim a performance improvement
+without before/after measurements.
+
+Limitations: the benchmark performs GET requests only, includes TCP setup and
+teardown in latency, and samples latency rather than retaining every sample.
+CPU/RSS sampling requires Linux `/proc`. It does not model TLS, keep-alive,
+HTTP/2, distributed deployments, or production traffic mixes. No Grafana
+dashboard or integration is included.
 
 The CTest suite includes parser and policy unit tests and local integration
 tests for connection limits, request-size limits, timeouts, rate limiting,
 IPv4 filtering, API-key and JWT authentication, role enforcement, security
-headers, backend credential stripping, backend failures, partial I/O, and
-cleanup. Integration tests bind dynamically allocated ports and do not require
-external network access.
+headers, backend credential stripping, backend failures, partial I/O, cleanup,
+metrics endpoint authorization, and request-ID propagation. Observability unit
+tests cover bounded metric cardinality, exposition, histograms, request IDs,
+and escaped JSON logs. Integration tests bind dynamically allocated ports and
+do not require external network access.
 
 ### Optional JWT fuzz target
 

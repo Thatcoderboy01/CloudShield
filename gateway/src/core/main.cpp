@@ -1,5 +1,7 @@
 #include "network/tcp_server.hpp"
 
+#include "observability/logger.hpp"
+
 #include <charconv>
 #include <cerrno>
 #include <cmath>
@@ -300,7 +302,10 @@ int main(int argc, char* argv[]) {
                    "DELETE:/api/items=admin] "
                    "[--jwt-issuer ISSUER] [--jwt-audience AUDIENCE] "
                    "[--jwt-clock-skew-seconds N] [--jwt-max-token-bytes N]\n"
-                   "[--jwt-revocation-capacity N]\n"
+                   "[--jwt-revocation-capacity N] "
+                   "[--metrics-path /metrics|off] "
+                   "[--log-level debug|info|warn|error] "
+                   "[--log-output stdout|stderr]\n"
                    "Secrets are read from CLOUDSHIELD_API_KEY, "
                    "CLOUDSHIELD_{ADMIN,DEVELOPER,VIEWER}_API_KEY, and "
                    "CLOUDSHIELD_JWT_SECRET or CLOUDSHIELD_JWT_KEYS "
@@ -471,6 +476,22 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Invalid JWT revocation capacity\n";
                 return 2;
             }
+        } else if (option == "--metrics-path") {
+            config.metrics_path = value == "off" ? "" : std::string(value);
+        } else if (option == "--log-level") {
+            if (!cloudshield::observability::parseLogLevel(
+                    value,
+                    config.log_level
+                )) {
+                std::cerr << "Invalid log level\n";
+                return 2;
+            }
+        } else if (option == "--log-output") {
+            if (value != "stdout" && value != "stderr") {
+                std::cerr << "Invalid log output; expected stdout or stderr\n";
+                return 2;
+            }
+            config.log_output = value;
         } else {
             std::cerr << "Unknown option: " << option << '\n';
             return 2;

@@ -70,7 +70,8 @@ bool isValidAuthenticationConfig(const AuthenticationConfig& config);
 AccessDecision authorizeRequest(
     const cloudshield::http::HttpRequest& request,
     const AuthenticationConfig& config,
-    JwtRevocationStore* revocations = nullptr
+    JwtRevocationStore* revocations = nullptr,
+    bool force_protected = false
 );
 
 }  // namespace cloudshield::security

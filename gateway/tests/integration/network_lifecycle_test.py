@@ -301,6 +301,163 @@ class NetworkLifecycleTests(unittest.TestCase):
                 return bytes(response)
             response.extend(chunk)
 
+    @staticmethod
+    def response_header(response, name):
+        headers = response.partition(b"\r\n\r\n")[0].split(b"\r\n")[1:]
+        expected = name.lower().encode("ascii") + b":"
+        for header in headers:
+            if header.lower().startswith(expected):
+                return header.partition(b":")[2].strip().decode("ascii")
+        return None
+
+    def test_metrics_endpoint_is_disabled_by_default(self):
+        backend = FakeBackend(lambda connection: None)
+        gateway = self.launch(backend)
+        client = socket.create_connection(("127.0.0.1", gateway.port), timeout=3)
+        client.sendall(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        response = self.read_response(client)
+        client.close()
+
+        self.assertTrue(response.startswith(b"HTTP/1.1 404 Not Found\r\n"))
+        self.assertIsNotNone(self.response_header(response, "X-Request-ID"))
+        self.assertNotIn(b"cloudshield_http_requests_total", response)
+        self.wait_for_released_resources(gateway)
+
+    def test_metrics_configuration_requires_authentication_and_avoids_health(self):
+        for metrics_path in ("/metrics", "/health"):
+            result = subprocess.run(
+                [
+                    self.executable,
+                    "--listen-address",
+                    "127.0.0.1",
+                    "--listen-port",
+                    "0",
+                    "--backend-address",
+                    "127.0.0.1",
+                    "--backend-port",
+                    "3000",
+                    "--metrics-path",
+                    metrics_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("LISTENING_PORT=", result.stdout)
+
+    def test_metrics_endpoint_requires_auth_and_reports_gateway_metrics(self):
+        key = "metrics-api-key-0123456789abcdef0123456789"
+        backend = FakeBackend(lambda connection: None)
+        gateway = self.launch(
+            backend,
+            environment={"CLOUDSHIELD_API_KEY": key},
+            **{
+                "--auth-mode": "api-key",
+                "--metrics-path": "/metrics",
+            },
+        )
+
+        def send(path, api_key=None, request_id=None):
+            headers = b""
+            if api_key is not None:
+                headers += b"X-API-Key: " + api_key.encode("ascii") + b"\r\n"
+            if request_id is not None:
+                headers += (
+                    b"X-Request-ID: " + request_id.encode("ascii") + b"\r\n"
+                )
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                b"GET " + path.encode("ascii")
+                + b" HTTP/1.1\r\nHost: localhost\r\n"
+                + headers + b"\r\n"
+            )
+            response = self.read_response(client)
+            client.close()
+            self.wait_for_released_resources(gateway)
+            return response
+
+        health = send("/health", request_id="phase5-health-check")
+        self.assertTrue(health.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertEqual(
+            self.response_header(health, "X-Request-ID"),
+            "phase5-health-check",
+        )
+
+        denied = send("/metrics")
+        self.assertTrue(denied.startswith(b"HTTP/1.1 401 Unauthorized\r\n"))
+        self.assertIn(b"Cache-Control: no-store\r\n", denied)
+        self.assertEqual(len(self.response_header(denied, "X-Request-ID")), 32)
+
+        scraped = send("/metrics", api_key=key)
+        self.assertTrue(scraped.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertIn(
+            b"Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n",
+            scraped,
+        )
+        body = scraped.partition(b"\r\n\r\n")[2]
+        self.assertIn(b"cloudshield_http_requests_total 2\n", body)
+        self.assertIn(b"cloudshield_auth_failures_total 1\n", body)
+        self.assertIn(b"cloudshield_active_connections 1\n", body)
+        self.assertNotIn(key.encode("ascii"), body)
+        self.assertEqual(len(self.response_header(scraped, "X-Request-ID")), 32)
+
+        next_scrape = send("/metrics", api_key=key)
+        next_body = next_scrape.partition(b"\r\n\r\n")[2]
+        self.assertIn(b"cloudshield_http_requests_total 3\n", next_body)
+        self.assertEqual(gateway.stop(), 0)
+        self.assertNotIn(key, gateway.output)
+
+    def test_request_ids_are_validated_returned_and_forwarded(self):
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond, expected_connections=3)
+        gateway = self.launch(backend)
+        request_headers = (
+            b"X-Request-ID: valid-client-id\r\n",
+            b"X-Request-ID: invalid id\r\n",
+            b"X-Request-ID: duplicate-one\r\n"
+            b"X-Request-ID: duplicate-two\r\n",
+        )
+        expected_ids = ["valid-client-id", None, None]
+
+        for index, (headers, expected_id) in enumerate(
+            zip(request_headers, expected_ids),
+            start=1,
+        ):
+            client = socket.create_connection(
+                ("127.0.0.1", gateway.port),
+                timeout=3,
+            )
+            client.sendall(
+                b"GET /api/hello HTTP/1.1\r\nHost: localhost\r\n"
+                + headers + b"\r\n"
+            )
+            self.assertTrue(backend.wait_for("accepted", index), backend.errors)
+            response = self.read_response(client)
+            client.close()
+            returned_id = self.response_header(response, "X-Request-ID")
+            self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+            self.assertIsNotNone(returned_id)
+            self.assertIn(
+                b"x-request-id: " + returned_id.encode("ascii") + b"\r\n",
+                backend.requests[index - 1].lower(),
+            )
+            if expected_id is None:
+                self.assertEqual(len(returned_id), 32)
+                self.assertNotIn(returned_id.encode("ascii"), headers)
+            else:
+                self.assertEqual(returned_id, expected_id)
+            self.wait_for_released_resources(gateway)
+
+        self.assertEqual(gateway.stop(), 0)
     def test_maximum_concurrent_clients_rejects_and_recovers(self):
         backend = FakeBackend(lambda connection: None)
         gateway = self.launch(backend, **{"--max-clients": 1})
@@ -938,6 +1095,10 @@ class NetworkLifecycleTests(unittest.TestCase):
             "roles": ["viewer"],
         }
         token = signed_jwt(secret, claims)
+        token_prefix, signature = token.rsplit(".", 1)
+        tampered_signature = ("B" if signature[0] == "A" else "A") + signature[1:]
+        invalid_token = f"{token_prefix}.{tampered_signature}"
+
         def respond(connection):
             connection.sendall(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
@@ -959,7 +1120,7 @@ class NetworkLifecycleTests(unittest.TestCase):
             None,
             b"Bearer",
             b"Basic " + token.encode("ascii"),
-            b"Bearer " + token[:-1].encode("ascii") + b"A",
+            b"Bearer " + invalid_token.encode("ascii"),
         ):
             client = socket.create_connection(
                 ("127.0.0.1", gateway.port),
@@ -1232,13 +1393,42 @@ class NetworkLifecycleTests(unittest.TestCase):
         self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
         self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
 
+    def test_client_half_close_does_not_duplicate_backend_request(self):
+        def respond(connection):
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            )
+
+        backend = FakeBackend(respond, expected_connections=1)
+        gateway = self.launch(backend)
+        client = self.connect_and_send(gateway)
+        client.shutdown(socket.SHUT_WR)
+        response = self.read_response(client)
+        client.close()
+
+        self.assertTrue(response.startswith(b"HTTP/1.1 200 OK\r\n"))
+        self.assertTrue(backend.wait_for("closed", 1), backend.errors)
+        self.assertEqual(len(backend.requests), 1)
+        self.wait_for_released_resources(gateway)
+
     def test_backend_disconnect_returns_502_and_releases_descriptors(self):
         def disconnect(connection):
             connection.shutdown(socket.SHUT_RDWR)
 
         backend = FakeBackend(disconnect)
         gateway = self.launch(backend)
-        client = self.connect_and_send(gateway)
+        secret = "never-log-this-bearer-secret"
+        request_id = "backend-failure-trace"
+        client = socket.create_connection(
+            ("127.0.0.1", gateway.port),
+            timeout=3,
+        )
+        client.sendall(
+            b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n"
+            b"Authorization: Bearer " + secret.encode("ascii") + b"\r\n"
+            b"X-API-Key: never-log-this-api-key\r\n"
+            b"X-Request-ID: " + request_id.encode("ascii") + b"\r\n\r\n"
+        )
         self.assertTrue(backend.wait_for("accepted", 1))
 
         response = bytearray()
@@ -1254,6 +1444,28 @@ class NetworkLifecycleTests(unittest.TestCase):
         self.assertEqual(gateway.stop(), 0)
         self.assertIn("CONNECTION_CLEANUP_OK", gateway.output)
         self.assertIn("EPOLL_CLEANUP_OK", gateway.output)
+        records = [
+            json.loads(line)
+            for line in gateway.output.splitlines()
+            if line.startswith("{")
+        ]
+        self.assertTrue(
+            any(
+                record["event"] == "backend-communication-failure"
+                and record["request_id"] == request_id
+                for record in records
+            )
+        )
+        self.assertTrue(
+            any(
+                record["event"] == "http_request"
+                and record["request_id"] == request_id
+                and record["status"] == 502
+                for record in records
+            )
+        )
+        self.assertNotIn(secret, gateway.output)
+        self.assertNotIn("never-log-this-api-key", gateway.output)
 
     def test_partial_io_and_backpressure_deliver_complete_response(self):
         body = b"z" * 800_000

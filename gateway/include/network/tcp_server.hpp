@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "observability/logger.hpp"
 #include "security/authentication.hpp"
 
 struct TcpServerConfig {
@@ -29,6 +30,10 @@ struct TcpServerConfig {
     std::chrono::milliseconds rate_limit_entry_ttl{300'000};
     std::string ip_filter_mode = "off";
     std::vector<std::string> ip_filter_addresses;
+    std::string metrics_path;
+    cloudshield::observability::LogLevel log_level =
+        cloudshield::observability::LogLevel::Info;
+    std::string log_output = "stderr";
     cloudshield::security::AuthenticationConfig authentication;
 };
 
