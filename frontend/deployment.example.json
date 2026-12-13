@@ -1,0 +1,19 @@
+{
+  "source": "example — replace with your own, non-secret values",
+  "environment": "local",
+  "listener": { "address": "0.0.0.0", "port": 8080 },
+  "backend": { "address": "backend", "port": 3000 },
+  "authentication": {
+    "mode": "api-key",
+    "protectedRoutes": ["/api/"],
+    "publicRoutes": ["/health"],
+    "routeRoles": ["/api/admin=admin"],
+    "routeMethodRoles": ["POST:/api/=admin|developer"]
+  },
+  "metricsPath": "/metrics",
+  "rateLimit": { "perSecond": 10, "burst": 20, "maxEntries": 10000, "entryTtlMs": 300000 },
+  "ipFilter": { "mode": "off", "addressCount": 0 },
+  "limits": { "maxClients": 1024, "maxBackends": 256, "maxRequestBytes": 65536, "maxHeaderBytes": 16384, "maxOutputBytes": 1048576 },
+  "timeouts": { "clientIdleMs": 60000, "backendConnectMs": 5000, "backendResponseMs": 30000, "requestMs": 60000 },
+  "logging": { "level": "info", "output": "stderr" }
+}
