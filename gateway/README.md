@@ -61,7 +61,7 @@ command-line options. The defaults are:
 | `--metrics-path` | `off` | Exact metrics endpoint path; disabled unless configured and authenticated |
 | `--log-level` | `info` | Minimum structured log level: `debug`, `info`, `warn`, or `error` |
 | `--log-output` | `stderr` | Structured log destination: `stdout` or `stderr` |
-| `--auth-mode` | `off` | `off`, `api-key`, `jwt`, or `either` |
+| `--auth-mode` | `api-key` | `off`, `api-key`, `jwt`, or `either` |
 | `--auth-protected-routes` | `/api/` | Comma-separated protected path prefixes |
 | `--auth-public-routes` | `/health` | Comma-separated public path prefixes; RBAC always overrides public prefixes |
 | `--route-role` | none | Comma-separated `path-prefix=role` rules |
@@ -123,9 +123,8 @@ forwarding headers.
 
 ## Authentication and authorization
 
-Authentication is disabled by default to preserve existing deployments. Enable
-API-key authentication with a secret supplied at runtime (do not put keys in
-source code or command-line arguments):
+API-key authentication is enabled by default. Supply a secret at runtime
+(do not put keys in source code or command-line arguments):
 
 ```sh
 export CLOUDSHIELD_API_KEY="$(openssl rand -hex 32)"

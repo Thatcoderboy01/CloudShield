@@ -53,4 +53,16 @@ benchmark-output/
 # Temporary files
 *.tmp
 *.temp
+*.tsbuildinfo
 EOF
+
+# Docker
+*.tar
+*.tar.gz
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

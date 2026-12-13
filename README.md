@@ -475,3 +475,87 @@ Independent Software Developer
 <p align="center">
   <sub>CloudShield — A gateway between incoming traffic and the services behind it.</sub>
 </p>
+
+### Docker Compose quick start
+
+Copy the environment template and replace the placeholder API key:
+
+```bash
+cp .env.example .env
+```
+
+Start the complete stack:
+
+```bash
+docker compose up --build
+```
+
+The public entry point is `http://127.0.0.1:8080` by default.
+Set `CLOUDSHIELD_PUBLIC_PORT` in `.env` to change the host port.
+
+Useful commands:
+
+```bash
+docker compose ps
+docker compose logs -f
+docker compose logs --tail=100 gateway
+docker compose down
+```
+
+### Run the gateway
+
+After starting the development backend on port `3000`, launch the CloudShield executable using its actual build location.
+
+For the current known build layout:
+
+```bash
+./build/gateway/cloudshield
+```
+
+### Verify the local endpoint
+
+```bash
+curl -i http://127.0.0.1:8080/health
+```
+
+### Verify reverse proxying
+
+```bash
+curl -i http://127.0.0.1:8080/api/hello
+```
+
+```bash
+curl -i http://127.0.0.1:8080/api/health
+```
+
+---
+
+## 11 — Project Direction
+
+CloudShield is being developed around a specific engineering question:
+
+**How can a lightweight API gateway be designed using modern C++ and Linux networking primitives while keeping request processing, backend communication, and security policies under explicit control?**
+
+The work focuses on understanding and implementing the networking mechanisms behind an API gateway rather than simply integrating an existing gateway framework.
+
+The intended result is a modular Linux API gateway with configurable routing, controlled backend access, traffic policies, and measurable operational behavior.
+
+---
+
+## Author
+
+**Ritesh Ray**
+
+Independent Software Developer
+
+[GitHub](https://github.com/Thatcoderboy01) · [Portfolio](https://riteshray.tech)
+
+---
+
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=500&size=15&duration=3500&pause=1000&color=38BDF8&center=true&vCenter=true&width=600&lines=Built+from+the+socket+up.;Designed+for+controlled+API+traffic.;CloudShield+%E2%80%94+Engineering+at+the+gateway." alt="CloudShield closing animation" />
+</p>
+
+<p align="center">
+  <sub>CloudShield — A gateway between incoming traffic and the services behind it.</sub>
+</p>
