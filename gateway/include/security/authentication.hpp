@@ -34,7 +34,7 @@ struct MethodRouteRoleRequirement {
 };
 
 struct AuthenticationConfig {
-    AuthenticationMode mode = AuthenticationMode::Disabled;
+    AuthenticationMode mode = AuthenticationMode::ApiKey;
     std::vector<ApiKeyCredential> api_keys;
     JwtConfig jwt;
     std::vector<std::string> protected_routes{"/api/"};

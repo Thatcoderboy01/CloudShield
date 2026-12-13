@@ -295,13 +295,46 @@ void rejectAcceptedClient(
     closeDescriptor(client_fd);
 }
 
+bool isValidBackendAddress(std::string_view address) {
+    if (cloudshield::security::isValidIpv4(address)) {
+        return true;
+    }
+    if (address.empty() || address.size() > 253) {
+        return false;
+    }
+
+    std::size_t label_start = 0;
+    while (label_start < address.size()) {
+        const std::size_t dot = address.find('.', label_start);
+        const std::size_t label_end =
+            dot == std::string_view::npos ? address.size() : dot;
+        const std::size_t label_length = label_end - label_start;
+        if (label_length == 0 || label_length > 63) {
+            return false;
+        }
+        for (std::size_t i = label_start; i < label_end; ++i) {
+            const unsigned char character =
+                static_cast<unsigned char>(address[i]);
+            if (!(std::isalnum(character) ||
+                  (character == '-' &&
+                   i > label_start &&
+                   i + 1 < label_end))) {
+                return false;
+            }
+        }
+        if (label_end == address.size()) break;
+        label_start = label_end + 1;
+    }
+    return true;
+}
+
 bool validResourceConfig(const TcpServerConfig& config) {
     constexpr auto MAX_TIMEOUT = std::chrono::hours(24);
     return (config.ip_filter_mode == "off" ||
             config.ip_filter_mode == "allow" ||
             config.ip_filter_mode == "block") &&
            cloudshield::security::isValidIpv4(config.listen_address) &&
-           cloudshield::security::isValidIpv4(config.backend_address) &&
+           isValidBackendAddress(config.backend_address) &&
            config.backend_port != 0 &&
            config.client_send_buffer_bytes >= 0 &&
            std::all_of(
@@ -334,6 +367,10 @@ bool validResourceConfig(const TcpServerConfig& config) {
            cloudshield::security::isValidAuthenticationConfig(
                config.authentication
            ) &&
+           (config.authentication.mode ==
+                cloudshield::security::AuthenticationMode::Disabled
+                ? config.listen_address != "0.0.0.0"
+                : true) &&
            validMetricsPath(config.metrics_path) &&
            (config.metrics_path.empty() ||
             config.authentication.mode !=

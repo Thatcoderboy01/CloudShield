@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <unistd.h>
 
 
@@ -25,51 +26,51 @@ ConnectResult startBackendConnection(
         return {ConnectStatus::Failed, -1, EINVAL};
     }
 
-    int fd;
-    do {
-        fd = socket(
-            AF_INET,
-            SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
-            0
-        );
-    } while (fd == -1 && errno == EINTR);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
 
-    if (fd == -1) {
-        return {ConnectStatus::Failed, -1, errno};
+    addrinfo* resolved = nullptr;
+    const std::string service = std::to_string(port);
+    const int resolve_result = getaddrinfo(address, service.c_str(), &hints, &resolved);
+    if (resolve_result != 0) {
+        return {ConnectStatus::Failed, -1, EINVAL};
     }
 
-    sockaddr_in backend_addr{};
-    backend_addr.sin_family = AF_INET;
-    backend_addr.sin_port = htons(port);
+    int last_error = EINVAL;
+    for (addrinfo* candidate = resolved;
+         candidate != nullptr;
+         candidate = candidate->ai_next) {
+        int fd;
+        do {
+            fd = socket(
+                candidate->ai_family,
+                candidate->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                candidate->ai_protocol
+            );
+        } while (fd == -1 && errno == EINTR);
 
-    const int address_result = inet_pton(
-        AF_INET,
-        address,
-        &backend_addr.sin_addr
-    );
+        if (fd == -1) {
+            last_error = errno;
+            continue;
+        }
 
-    if (address_result != 1) {
-        const int error = address_result == 0 ? EINVAL : errno;
+        if (connect(fd, candidate->ai_addr, candidate->ai_addrlen) == 0) {
+            freeaddrinfo(resolved);
+            return {ConnectStatus::Connected, fd, 0};
+        }
+
+        if (errno == EINPROGRESS || errno == EINTR) {
+            freeaddrinfo(resolved);
+            return {ConnectStatus::InProgress, fd, 0};
+        }
+
+        last_error = errno;
         close(fd);
-        return {ConnectStatus::Failed, -1, error};
     }
 
-    if (connect(
-            fd,
-            reinterpret_cast<sockaddr*>(&backend_addr),
-            sizeof(backend_addr)
-        ) == 0) {
-        return {ConnectStatus::Connected, fd, 0};
-    }
-
-    if (errno == EINPROGRESS || errno == EINTR) {
-        return {ConnectStatus::InProgress, fd, 0};
-    }
-
-    const int error = errno;
-    close(fd);
-
-    return {ConnectStatus::Failed, -1, error};
+    freeaddrinfo(resolved);
+    return {ConnectStatus::Failed, -1, last_error};
 }
 
 

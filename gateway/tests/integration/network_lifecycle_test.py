@@ -143,6 +143,8 @@ class ConnectBacklogBlocker:
 class Gateway:
     def __init__(self, executable, backend_port, options=None, environment=None):
         options = options or {}
+        if "--auth-mode" not in options:
+            options = {"--auth-mode": "off", **options}
         process_environment = os.environ.copy()
         if environment:
             for name in AUTH_ENVIRONMENT_NAMES:
@@ -255,6 +257,8 @@ class NetworkLifecycleTests(unittest.TestCase):
 
     def launch(self, backend, environment=None, **options):
         self.addCleanup(backend.stop)
+        if "--auth-mode" not in options:
+            options["--auth-mode"] = "off"
         gateway = Gateway(
             self.executable,
             backend.port,
